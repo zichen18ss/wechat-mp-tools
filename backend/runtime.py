@@ -92,6 +92,70 @@ def host_path_hint(path) -> str:
     return target
 
 
+def _is_ascii_path(path) -> bool:
+    try:
+        return str(path).isascii()
+    except Exception:
+        return False
+
+
+def _ascii_ca_bundle_targets(filename: str) -> list:
+    """Windows 下可用的纯 ASCII 证书存放位置（优先用户目录，其次 ProgramData 等）。"""
+    if sys.platform != "win32":
+        return []
+    bases = (
+        os.environ.get("LOCALAPPDATA", ""),
+        os.environ.get("PROGRAMDATA", ""),
+        os.environ.get("PUBLIC", ""),
+        os.environ.get("SystemRoot", ""),
+    )
+    targets = []
+    for base in bases:
+        if base and _is_ascii_path(base):
+            targets.append(Path(base) / "wechat-mp-tools" / "certs" / filename)
+    return targets
+
+
+def ensure_ascii_ca_bundle(ca_path: str) -> str:
+    """Windows 下 libcurl（curl_cffi）无法加载含非 ASCII 字符路径的 CA 文件，
+    会报 ``curl: (77) error adding trust anchors from locations``。
+    证书路径本身为 ASCII 时直接复用；否则复制一份到纯 ASCII 目录并返回新路径，
+    同时设置 CURL_CA_BUNDLE / REQUESTS_CA_BUNDLE / SSL_CERT_FILE。
+    失败或无需处理时返回空字符串。
+    """
+    if not ca_path or sys.platform != "win32":
+        return ""
+    try:
+        if _is_ascii_path(ca_path) and os.path.exists(ca_path):
+            return ""
+        src = Path(ca_path)
+        if not src.exists():
+            return ""
+        src_stat = src.stat()
+        for target in _ascii_ca_bundle_targets(src.name):
+            try:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                if target.exists():
+                    dst_stat = target.stat()
+                    if dst_stat.st_size == src_stat.st_size and dst_stat.st_mtime >= src_stat.st_mtime:
+                        result = str(target)
+                        os.environ["CURL_CA_BUNDLE"] = result
+                        os.environ["REQUESTS_CA_BUNDLE"] = result
+                        os.environ["SSL_CERT_FILE"] = result
+                        return result
+                shutil.copyfile(src, target)
+                result = str(target)
+                os.environ["CURL_CA_BUNDLE"] = result
+                os.environ["REQUESTS_CA_BUNDLE"] = result
+                os.environ["SSL_CERT_FILE"] = result
+                return result
+            except OSError:
+                continue
+    except OSError:
+        pass
+    return ""
+
+
 def configure_runtime():
     # 限制 Linux glibc ptmalloc 的线程内存池数量，防止多线程并发时产生大量碎片与虚增内存占用
     os.environ.setdefault("MALLOC_ARENA_MAX", "2")
@@ -138,6 +202,8 @@ def configure_runtime():
                     os.environ["REQUESTS_CA_BUNDLE"] = str(candidate)
                     os.environ["SSL_CERT_FILE"] = str(candidate)
                     break
+        elif ca_path:
+            ensure_ascii_ca_bundle(ca_path)
     except Exception:
         pass
 
