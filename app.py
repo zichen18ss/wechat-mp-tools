@@ -65,6 +65,7 @@ from backend.bilibili import bilibili_bp
 from backend.bilibili_login import bilibili_login_bp
 from backend.updater import updater_bp
 from backend.waterwall import waterwall_bp
+from backend.open_source import open_source_bp, tracker as open_source_tracker
 
 # ── Flask 应用 ────────────────────────────────────────────
 static_folder_path = resource_dir() / "frontend"
@@ -96,6 +97,7 @@ app.register_blueprint(bilibili_bp)
 app.register_blueprint(bilibili_login_bp)
 app.register_blueprint(updater_bp)
 app.register_blueprint(waterwall_bp)
+app.register_blueprint(open_source_bp)
 
 
 # 确保必要目录与数据库结构就绪
@@ -114,6 +116,12 @@ start_session_keepalive_thread()
 # 启动 RSS 自动抓取调度器
 from backend.rss_scheduler import rss_scheduler
 rss_scheduler.start()
+
+# 启动开源项目追踪调度器（失败不影响服务启动）
+try:
+    open_source_tracker.start()
+except Exception as _os_exc:
+    print(f"[warn] 开源项目追踪调度器启动失败: {_os_exc}")
 
 
 

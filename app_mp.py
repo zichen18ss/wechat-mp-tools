@@ -44,12 +44,14 @@ from backend.auth import auth_bp
 from backend.config import APP_VERSION, ensure_dirs, get_settings, save_settings
 from backend.admin_auth import init_admin_auth, bootstrap_on_startup
 from backend.proxy import proxy_bp
+from backend.open_source import open_source_bp, tracker as open_source_tracker
 
 ENABLED_MODULES = [
     "公众号登录（微信读书扫码）",
     "公众号账号与文章列表",
     "文章下载 / 导出（HTML / Markdown / PDF）",
     "RSS 订阅与定时增量抓取",
+    "开源项目追踪（日报 / 评估 / 机会简报）",
     "代理配置",
 ]
 
@@ -66,6 +68,7 @@ app.register_blueprint(accounts_bp)
 app.register_blueprint(articles_bp)
 app.register_blueprint(account_pool_bp)
 app.register_blueprint(proxy_bp)
+app.register_blueprint(open_source_bp)
 
 ensure_dirs()
 migrate_legacy_config()
@@ -78,6 +81,11 @@ try:
     rss_scheduler.start()
 except Exception as exc:  # noqa: BLE001
     print(f"[warn] RSS 调度器启动失败：{exc}", file=sys.stderr)
+
+try:
+    open_source_tracker.start()
+except Exception as exc:  # noqa: BLE001
+    print(f"[warn] 开源项目追踪调度器启动失败：{exc}", file=sys.stderr)
 
 
 # ── 基础接口 ──────────────────────────────────────────────

@@ -23,6 +23,7 @@ const Router = {
             'channels_hub': typeof ChannelsHubPage !== 'undefined' ? ChannelsHubPage : null,
             'proxy': ProxyPage,
             'settings': SettingsPage,
+            'open_source': typeof OpenSourcePage !== 'undefined' ? OpenSourcePage : null,
             'transcode': typeof TranscodePage !== 'undefined' ? TranscodePage : null,
             'dy_transcode': typeof TranscodePage !== 'undefined' ? TranscodePage : null,
             

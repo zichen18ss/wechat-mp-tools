@@ -438,6 +438,46 @@ const API = {
         openParent(path)            { return API.post('/api/xhs/open-parent', { path }); },
     },
 
+    // ── Open Source Projects API ─────────────────────────
+    openSource: {
+        query(params = {}) {
+            const q = Object.keys(params).filter(k => {
+                const v = params[k];
+                return v !== '' && v !== null && v !== undefined && v !== false;
+            }).map(k => `${encodeURIComponent(k)}=${encodeURIComponent(params[k] === true ? '1' : params[k])}`).join('&');
+            return q ? `?${q}` : '';
+        },
+        overview() { return API.get('/api/open-source/overview', { showError: false }); },
+        feed(params) { return API.get(`/api/open-source/feed${this.query(params)}`); },
+        markRead(id, read) { return API.post('/api/open-source/articles/read', { id, read }); },
+        projects(params) { return API.get(`/api/open-source/projects${this.query(params)}`); },
+        project(repoId) { return API.get(`/api/open-source/project?repo_id=${encodeURIComponent(repoId)}`); },
+        card(repoId) { return API.get(`/api/open-source/project/card?repo_id=${encodeURIComponent(repoId)}`); },
+        compare(ids) { return API.get(`/api/open-source/project/compare?ids=${encodeURIComponent(ids.join(','))}`); },
+        watch(repoId, watched) { return API.post('/api/open-source/project/watch', { repo_id: repoId, watched }); },
+        pipeline(repoId, patch = {}) { return API.request('/api/open-source/project/pipeline', { method: 'PATCH', body: { repo_id: repoId, ...patch } }); },
+        refresh(repoId) { return API.post('/api/open-source/project/refresh', { repo_id: repoId }); },
+        starHistory(repoId) { return API.post('/api/open-source/project/star-history', { repo_id: repoId }); },
+        ai(repoId) { return API.post('/api/open-source/project/ai', { repo_id: repoId }); },
+        tags() { return API.get('/api/open-source/tags', { showError: false }); },
+        sources() { return API.get('/api/open-source/sources', { showError: false }); },
+        addSource(payload) { return API.post('/api/open-source/sources', payload); },
+        updateSource(payload) { return API.request('/api/open-source/sources', { method: 'PATCH', body: payload }); },
+        deleteSource(fakeid) { return API.delete(`/api/open-source/sources?fakeid=${encodeURIComponent(fakeid)}`); },
+        run(fakeid) { return API.post('/api/open-source/run', fakeid ? { fakeid } : {}); },
+        runs() { return API.get('/api/open-source/runs', { showError: false }); },
+        briefing(period = 'daily', date = '') { return API.get(`/api/open-source/briefing${this.query({ period, date })}`); },
+        pushBriefing(period = 'daily', date = '') { return API.post('/api/open-source/briefing/push', { period, date }); },
+        collections() { return API.get('/api/open-source/collections'); },
+        createCollection(payload) { return API.post('/api/open-source/collections', payload); },
+        updateCollection(payload) { return API.request('/api/open-source/collections', { method: 'PATCH', body: payload }); },
+        deleteCollection(id) { return API.delete(`/api/open-source/collections?id=${encodeURIComponent(id)}`); },
+        settings() { return API.get('/api/open-source/settings'); },
+        saveSettings(payload) { return API.post('/api/open-source/settings', payload); },
+        exportUrl(type, format = 'md', params = {}) { return `/api/open-source/export${this.query({ type, format, ...params })}`; },
+        exportObsidian(payload) { return API.post('/api/open-source/export/obsidian', payload); },
+    },
+
     // ── Version Update API ──────────────────────────────
     version: {
         check()         { return API.get('/api/version/check', { showError: false }); },

@@ -797,6 +797,7 @@ _VIEWER_EXACT_GET_PATHS = frozenset({
 
 _VIEWER_GET_PREFIXES = (
     "/api/articles/list/",
+    "/api/open-source/",
 )
 
 
