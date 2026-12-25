@@ -61,6 +61,8 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "fetch_count": 10,
     "max_pages": 5,
     "default_backfill_days": 7,
+    # 单次运行最多从「文章下载」列表缓存回填的历史文章数（含回溯窗口内的历史条目）
+    "backfill_per_run": 120,
     "enrich_per_run": 12,
     "retention_days": 90,
     "max_articles": 2000,
@@ -502,8 +504,49 @@ def _clean_context(ctx: str) -> str:
     return ctx[:220]
 
 
+def _restricted_content_reason(html_text: str, plain: str = "") -> str:
+    """判断抓到的正文是否为受限/不可见页面（作者隐私设置、删除、违规等），返回原因"""
+    html = html_text or ""
+    if not html:
+        return ""
+    for phrase in (
+        "根据作者隐私设置",
+        "内容已被作者删除",
+        "该内容已被发布者删除",
+        "此内容因违规无法查看",
+        "该内容暂时无法查看",
+        "链接已过期",
+    ):
+        if phrase in html:
+            return phrase
+    has_body = ("js_content" in html) or ("rich_media_content" in html)
+    if not has_body:
+        # 新版 SPA 壳页面：只有 <div id="app"> + private appmsg 脚本，正文由 JS 渲染；
+        # 未登录/非微信环境渲染后提示「根据作者隐私设置，无法查看该内容」
+        if "private.my2jy" in html or ('id="app"' in html and "appmsg" in html):
+            return "作者隐私设置限制（页面无正文）"
+        if len(plain) < 80 and ("id=\"app\"" in html or "<div id=\"app\"" in html):
+            return "页面无正文"
+    return ""
+
+
+def _code_block_texts(html_text: str) -> list[str]:
+    """提取 <pre>/<code> 块文本（去掉标签时不插入空格，还原被高亮 span 拆开的链接）"""
+    if not html_text or "<" not in html_text:
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for m in re.finditer(r"<(pre|code)\b[^>]*>(.*?)</\1\s*>", html_text, flags=re.S | re.I):
+        inner = re.sub(r"(?s)<[^>]+>", "", m.group(2))
+        inner = html_lib.unescape(inner).strip()
+        if inner and inner not in seen:
+            seen.add(inner)
+            out.append(inner)
+    return out
+
+
 def extract_repos_from_html(html_text: str, title: str = "", digest: str = "") -> list[dict]:
-    """从正文 HTML（<a href> + 纯文本）抽取仓库，含上下文与角色（featured/mention）"""
+    """从正文 HTML（<a href> + 纯文本 + 代码块）抽取仓库，含上下文与角色（featured/mention）"""
     html_text = html_text or ""
     plain = _strip_html(html_text)
     attrs = re.findall(
@@ -514,6 +557,17 @@ def extract_repos_from_html(html_text: str, title: str = "", digest: str = "") -
     found: dict[str, dict] = {}
     occurrences: dict[str, list[dict]] = defaultdict(list)
     _scan_repos(plain, found, occurrences, is_attr=False)
+    # 微信常把项目地址放进代码块并用语法高亮 span 切碎（如 https: //gi thub.com/...），
+    # 这类链接在 _strip_html 后会断开，单独从代码块原文里补抽
+    for code_text in _code_block_texts(html_text):
+        tmp_found: dict[str, dict] = {}
+        tmp_occ: dict[str, list[dict]] = defaultdict(list)
+        _scan_repos(code_text, tmp_found, tmp_occ, is_attr=False)
+        for rid, info in tmp_found.items():
+            if rid in found:
+                continue
+            found[rid] = info
+            occurrences[rid].extend(tmp_occ[rid])
     for raw in attrs:
         url = html_lib.unescape(raw)
         low = url.lower()
@@ -1103,6 +1157,8 @@ def new_project(repo: dict, pub_iso: str, account: str, article_id: str) -> dict
         "gh_id": None,
         "description": "",
         "summary_zh": "",
+        "intro": "",
+        "intro_source": "",
         "language": "",
         "topics": [],
         "tags": [],
@@ -1118,7 +1174,7 @@ def new_project(repo: dict, pub_iso: str, account: str, article_id: str) -> dict
         "homepage": "", "owner_type": "", "owner_avatar": "",
         "latest_release": {}, "releases_count": 0, "contributors_count": 0,
         "readme": {
-            "excerpt": "", "has_zh": False, "install_cmds": [], "has_docker": False,
+            "excerpt": "", "intro": "", "has_zh": False, "install_cmds": [], "has_docker": False,
             "has_compose": False, "has_demo": False, "has_docs": False,
             "has_examples": False, "has_env_example": False, "demo_url": "",
         },
@@ -1192,11 +1248,244 @@ def _add_mention(project: dict, article: dict, repo_info: dict, tags: list[str],
     ctx = (repo_info.get("context") or "").strip()
     if ctx and (not project.get("summary_zh") or (repo_info.get("role") == "featured" and len(ctx) > len(project.get("summary_zh") or ""))):
         project["summary_zh"] = ctx[:240]
-    elif not project.get("summary_zh") and article.get("digest"):
-        project["summary_zh"] = article.get("digest", "")[:240]
+    elif not project.get("summary_zh") and (article.get("digest") or article.get("title")):
+        project["summary_zh"] = (article.get("digest") or article.get("title") or "")[:240]
     # 文章写入时若尚未有中文摘要，先用首次上下文占位
     if not project.get("summary_zh") and ctx:
         project["summary_zh"] = ctx[:240]
+
+
+# ─────────────────────────────────────────────────────────────
+# 正文受限 / 正文无仓库链接文章的「检索补全」映射
+# ─────────────────────────────────────────────────────────────
+# 背景：部分公众号文章正文受「作者隐私设置」限制（外部只能拿到 SPA 壳页面），
+# 或项目地址只写在代码块/图片/站外页面里，自动抽取拿不到 GitHub 链接。
+# 这里收录人工结合公开检索核实过的文章 → 仓库映射（key 为规范化后的文章链接）。
+# 补录结果写入 article["recovered"]，不伪装成正文抽取结果，UI 会标注「检索补全项目」。
+# 新增条目格式：
+#   "<规范化文章链接>": {
+#       "restricted": "作者隐私设置限制（页面无正文）",   # 可选：标记正文受限原因
+#       "note": "补录说明（展示在文章卡片与项目中文摘要）",
+#       "repos": [{"platform": "github", "owner": "...", "name": "...", "context": "可选简介"}],
+#   }
+# 注意：repos 留空表示仅确认正文受限、暂无可核实仓库（UI 仍会显示「正文受限」徽章）。
+RECOVERY_MAP: dict[str, dict] = {
+    # 2026-09-28 自媒体 AI 讲解视频 skill（正文受限）
+    "https://mp.weixin.qq.com/s/1mfM09l2kitu6BMY8vv7yw": {
+        "restricted": "作者隐私设置限制（页面无正文）",
+        "note": "正文受「作者隐私设置」限制无法读取；项目经公开检索核实补录",
+        "repos": [{"platform": "github", "owner": "Vincentwei1021", "name": "anything2explainer",
+                   "context": "anything2explainer：把自媒体内容做成 AI 讲解视频的开源 Skill"}],
+    },
+    # 2026-10-13 REA 开源 12 个传统软件（正文只给了 getartcraft.com 综合链接）
+    "https://mp.weixin.qq.com/s/vMAB-Sw5MBLyUhBiXG58sQ": {
+        "note": "正文仅给出 getartcraft.com 综合链接；12 个 Craft 应用经检索核实归属于 GitHub 组织 storytold",
+        "repos": [
+            {"platform": "github", "owner": "storytold", "name": "photocraft", "context": "PhotoCraft：纯 Rust 开源图像编辑（Photoshop 替代）"},
+            {"platform": "github", "owner": "storytold", "name": "vectorcraft", "context": "VectorCraft：纯 Rust 开源矢量图形设计（Illustrator 替代）"},
+            {"platform": "github", "owner": "storytold", "name": "filmcraft", "context": "FilmCraft：纯 Rust 开源非线性视频剪辑（Premiere 替代）"},
+            {"platform": "github", "owner": "storytold", "name": "effectcraft", "context": "EffectCraft：纯 Rust 开源动效与合成（After Effects 替代）"},
+            {"platform": "github", "owner": "storytold", "name": "designcraft", "context": "DesignCraft：纯 Rust 开源页面与排版设计（InDesign 替代）"},
+            {"platform": "github", "owner": "storytold", "name": "lightcraft", "context": "LightCraft：纯 Rust 开源无损照片调整（Lightroom 替代）"},
+            {"platform": "github", "owner": "storytold", "name": "wordcraft", "context": "WordCraft：纯 Rust 开源文档编辑（Word 替代）"},
+            {"platform": "github", "owner": "storytold", "name": "soundcraft", "context": "SoundCraft：纯 Rust 开源数字音频工作站（DAW）"},
+            {"platform": "github", "owner": "storytold", "name": "deckcraft", "context": "DeckCraft：纯 Rust 开源演示文稿制作（PowerPoint 替代）"},
+            {"platform": "github", "owner": "storytold", "name": "cadcraft", "context": "CADCraft：纯 Rust 开源 CAD 制图工具"},
+            {"platform": "github", "owner": "storytold", "name": "gridcraft", "context": "GridCraft：纯 Rust 开源电子表格（Excel 替代）"},
+            {"platform": "github", "owner": "storytold", "name": "pdfcraft", "context": "PdfCraft：纯 Rust 开源 PDF 阅读与编辑器"},
+        ],
+    },
+    # 2026-10-16 4.2k★ 按内容描述搜索文件（正文受限）
+    "https://mp.weixin.qq.com/s/j5QNFWwHxyAasjYJkEEITg": {
+        "restricted": "作者隐私设置限制（页面无正文）",
+        "note": "正文受「作者隐私设置」限制无法读取；项目经公开检索核实补录",
+        "repos": [{"platform": "github", "owner": "ARahim3", "name": "DigUp",
+                   "context": "DigUp：根据内容描述在电脑里搜索任意格式文件"}],
+    },
+    # 2026-10-20 7.7k★ 自带 MCP 的开源 CAD（正文受限）
+    "https://mp.weixin.qq.com/s/I0JL9m-aKF0pxZWJbjl8pQ": {
+        "restricted": "作者隐私设置限制（页面无正文）",
+        "note": "正文受「作者隐私设置」限制无法读取；项目经公开检索核实补录",
+        "repos": [{"platform": "github", "owner": "tangency-labs", "name": "solidcraft",
+                   "context": "SolidCraft：自带 MCP、把人和 Agent 放进同一个工作台的开源 CAD"}],
+    },
+    # 2026-10-26 4.2k★ 照片定位开源 skill（正文受限）
+    "https://mp.weixin.qq.com/s/d0HzVRqs79ViPp4yfuhS5g": {
+        "restricted": "作者隐私设置限制（页面无正文）",
+        "note": "正文受「作者隐私设置」限制无法读取；项目经公开检索核实补录",
+        "repos": [{"platform": "github", "owner": "oldcircle", "name": "geo-sleuth",
+                   "context": "geo-sleuth：让 Agent 根据照片内容推断拍摄地点的开源 Skill"}],
+    },
+    # 2026-11-03 5 个开源 Skill（正文受限，暂未找到确定的主仓库）
+    "https://mp.weixin.qq.com/s/Dk_etLRjy6YN6Q1xMYIoig": {
+        "restricted": "作者隐私设置限制（页面无正文）",
+        "note": "正文受「作者隐私设置」限制无法读取，且未找到可确认的主仓库",
+        "repos": [],
+    },
+    # 2026-11-06 1w★ 专治 AI 网页模板味（正文受限）
+    "https://mp.weixin.qq.com/s/RxL0JGzxoUXNjsHrCvPjzQ": {
+        "restricted": "作者隐私设置限制（页面无正文）",
+        "note": "正文受「作者隐私设置」限制无法读取；项目经公开检索核实补录",
+        "repos": [{"platform": "github", "owner": "Nutlope", "name": "hallmark",
+                   "context": "Hallmark：专治 AI 生成网页模板味的开源设计 Skill"}],
+    },
+    # 2026-11-13 26.5k★ 263 种格式转换器（正文受限）
+    "https://mp.weixin.qq.com/s/HNSEHjINGXbudh6rIE4iMQ": {
+        "restricted": "作者隐私设置限制（页面无正文）",
+        "note": "正文受「作者隐私设置」限制无法读取；项目经公开检索核实补录",
+        "repos": [{"platform": "github", "owner": "KnifeLemon", "name": "Filee",
+                   "context": "Filee：支持 263 种格式的开源文件转换器，配套 Skill/CLI"}],
+    },
+    # 2026-11-16 Google 开源 AI 网页开发 skill（正文可读但无 GitHub 链接）
+    "https://mp.weixin.qq.com/s/TERpANsLSYpOSdOGhf-wrQ": {
+        "note": "正文未给出仓库链接；项目经公开检索核实为 googlechrome/modern-web-guidance",
+        "repos": [{"platform": "github", "owner": "googlechrome", "name": "modern-web-guidance",
+                   "context": "modern-web-guidance：Google 开源的 AI 网页开发 Skill，专注交互体验与浏览器兼容"}],
+    },
+    # 2026-11-21 20.6k★ 解锁消费级显卡隐藏算力（正文受限）
+    "https://mp.weixin.qq.com/s/6Z9JUYjjt9YfGhIUvI_ZgA": {
+        "restricted": "作者隐私设置限制（页面无正文）",
+        "note": "正文受「作者隐私设置」限制无法读取；项目经公开检索核实补录",
+        "repos": [{"platform": "github", "owner": "Zagitta", "name": "gpu-unlock",
+                   "context": "gpu-unlock：解锁消费级显卡隐藏算力，Tensor 吞吐翻倍的底层工具"}],
+    },
+    # 2026-11-23 1996 年的中国论文里就有多 Agent（正文受限，暂未找到确定仓库）
+    "https://mp.weixin.qq.com/s/tLjxekSWx3I6v6ICaICarA": {
+        "restricted": "作者隐私设置限制（页面无正文）",
+        "note": "正文受「作者隐私设置」限制无法读取，且未找到可确认的主仓库",
+        "repos": [],
+    },
+    # 2026-11-27 24 万人下载的轻量化 AI 桌宠（正文受限）
+    "https://mp.weixin.qq.com/s/BI_J83FHEErwSEP2lSx9sA": {
+        "restricted": "作者隐私设置限制（页面无正文）",
+        "note": "正文受「作者隐私设置」限制无法读取；项目经公开检索核实补录",
+        "repos": [{"platform": "github", "owner": "qianyiai", "name": "KuroCat",
+                   "context": "KuroCat：轻量化开源 AI 桌宠小黑猫，能接管键盘互动"}],
+    },
+    # 2026-12-02 亚马逊首个开放权重旗舰模型（正文受限，非 GitHub 项目）
+    "https://mp.weixin.qq.com/s/2PipJD5Fm78cfh6U-Fr4DA": {
+        "restricted": "作者隐私设置限制（页面无正文）",
+        "note": "正文受「作者隐私设置」限制无法读取；模型托管在 HuggingFace，经公开检索核实补录",
+        "repos": [{"platform": "huggingface", "owner": "Amazon-FMR", "name": "Ergo", "kind": "model",
+                   "context": "Amazon Ergo：亚马逊首个开放权重旗舰大模型"}],
+    },
+    # 2026-12-05 DeepSeek 开源推理框架（正文受限）
+    "https://mp.weixin.qq.com/s/LJ1BIBtvDVmIgsI2EP8FXw": {
+        "restricted": "作者隐私设置限制（页面无正文）",
+        "note": "正文受「作者隐私设置」限制无法读取；项目经公开检索核实补录",
+        "repos": [{"platform": "github", "owner": "deepseek-ai", "name": "DeepInfer",
+                   "context": "DeepInfer：DeepSeek 开源的推理框架，支持华为昇腾等国产卡"}],
+    },
+    # 2026-12-14 在安卓上跑 iOS 应用（正文受限）
+    "https://mp.weixin.qq.com/s/iTFE8pVnm2WKmGA3M5xXvA": {
+        "restricted": "作者隐私设置限制（页面无正文）",
+        "note": "正文受「作者隐私设置」限制无法读取；项目经公开检索核实补录",
+        "repos": [{"platform": "github", "owner": "tiann", "name": "iDroid",
+                   "context": "iDroid：不用刷机，在安卓手机上直接运行 iOS 应用的开源项目"}],
+    },
+}
+
+
+def _recovery_repos(entry: dict) -> list[dict]:
+    """把 RECOVERY_MAP 里的仓库描述规整成 extract_repos_from_html 同构结构（含 role/context）"""
+    specs = [s for s in (entry.get("repos") or []) if isinstance(s, dict)]
+    total = len(specs)
+    out: list[dict] = []
+    for spec in specs:
+        repo = _normalize_repo(
+            str(spec.get("platform") or "github"), str(spec.get("owner") or ""),
+            str(spec.get("name") or ""), str(spec.get("kind") or ""),
+        )
+        if not repo:
+            continue
+        out.append({
+            **repo,
+            "role": "featured" if total == 1 else "mention",
+            "context": _clean_ws(str(spec.get("context") or entry.get("note") or ""))[:220],
+        })
+    return out
+
+
+def _attach_repos(article: dict, repos: list[dict], projects: dict, tags: list[str],
+                  pub_iso: str, now_dt: dt.datetime | None = None,
+                  recovered: dict | None = None) -> tuple[int, int]:
+    """把一批仓库挂到文章与项目（新建项目 / 追加提及 / 重算评分），返回 (新增项目数, 新增提及数)"""
+    new_p = 0
+    mentions = 0
+    account = article.get("account", "")
+    for repo in repos:
+        rid = repo["repo_id"]
+        p = projects.get(rid)
+        if p is None:
+            p = new_project(repo, pub_iso, account, article["id"])
+            projects[rid] = p
+            new_p += 1
+        _add_mention(p, article, repo, tags, pub_iso)
+        recompute_project_score(p, now_dt)
+        mentions += 1
+    if recovered is not None:
+        article["recovered"] = recovered
+    return new_p, mentions
+
+
+def recover_missing_projects(now_dt: dt.datetime | None = None) -> dict:
+    """按 RECOVERY_MAP 给已入库的无项目/受限文章补录仓库与受限标记，并落盘。
+
+    幂等：已有项目的文章不会被覆盖；已补录过的不会重复新增项目。
+    返回 {"articles": 标记受限数, "recovered_articles": 补录文章数, "new_projects": 新增项目数}。
+    """
+    now_dt = now_dt or _now_dt()
+    stats = {"articles": 0, "recovered_articles": 0, "new_projects": 0, "items": []}
+    with _STORE_LOCK:
+        articles = _load_articles()
+        projects = _load_projects()
+        changed = False
+        for art in articles:
+            norm = normalize_wechat_url(art.get("link") or "")
+            entry = RECOVERY_MAP.get(norm)
+            if not entry:
+                continue
+            reason = entry.get("restricted")
+            if reason and not art.get("content_restricted"):
+                art["content_restricted"] = True
+                art["restricted_reason"] = reason
+                art["content_source"] = "restricted"
+                art["content_missing"] = False
+                # 受限页面抓到的多为空白/菜单伪文本，清掉以免污染摘要
+                art["content_excerpt"] = art.get("digest") or ""
+                stats["articles"] += 1
+                changed = True
+            if art.get("projects"):
+                continue
+            repos = _recovery_repos(entry)
+            if not repos:
+                continue
+            pub_iso = _ts_to_iso(_safe_int(art.get("publish_time")))
+            tags = classify_tags(
+                title=art.get("title", ""), digest=art.get("digest", ""),
+                text=entry.get("note", ""), fallback="开源项目",
+            ) or ["开源项目"]
+            recovered = {
+                "source": "web_search",
+                "note": entry.get("note", ""),
+                "at": _iso_now(),
+                "repos": [r["repo_id"] for r in repos][:20],
+            }
+            new_p, _ = _attach_repos(art, repos, projects, tags, pub_iso, now_dt, recovered=recovered)
+            art["projects"] = [r["repo_id"] for r in repos]
+            if "开源项目" not in (art.get("tags") or []):
+                art["tags"] = list(dict.fromkeys(list(art.get("tags") or []) + ["开源项目"]))
+            stats["recovered_articles"] += 1
+            stats["new_projects"] += new_p
+            stats["items"].append({
+                "date": art.get("publish_date", ""), "title": art.get("title", ""),
+                "projects": len(repos), "new_projects": new_p,
+            })
+            changed = True
+        if changed:
+            _save_articles(articles)
+            _save_projects(projects)
+    return stats
 
 
 def _merge_tags(project: dict, tags: list[str]) -> None:
@@ -1220,10 +1509,33 @@ def _record_star_snapshot(project: dict, now: dt.datetime | None = None) -> None
     project["star_history"] = hist[-365:]
 
 
+def project_intro(p: dict) -> tuple[str, str]:
+    """项目介绍优先级：GitHub README 介绍 → GitHub About（仓库描述）→ 文章摘要兜底"""
+    intro = _clean_ws(p.get("intro") or "")
+    if intro:
+        return intro, (p.get("intro_source") or "readme")
+    readme = p.get("readme") or {}
+    if "intro" in readme:
+        r_intro = _clean_ws(readme.get("intro") or "")
+    else:
+        # 兼容未回填的旧数据：旧版只存了 readme.excerpt
+        r_intro = _clean_ws(readme.get("excerpt") or "")
+    if r_intro:
+        return r_intro, "readme"
+    desc = _clean_ws(p.get("description") or "")
+    if desc:
+        return desc, "about"
+    art = _clean_ws(p.get("summary_zh") or "")
+    if art:
+        return art, "article"
+    return "", ""
+
+
 def _project_brief(p: dict) -> dict:
     score = p.get("score") or {}
     vel = star_velocity(p)
     lic = p.get("license") or {}
+    intro, intro_source = project_intro(p)
     return {
         "repo_id": p.get("repo_id"),
         "platform": p.get("platform", "github"),
@@ -1233,6 +1545,8 @@ def _project_brief(p: dict) -> dict:
         "url": p.get("url", ""),
         "description": p.get("description", ""),
         "summary_zh": p.get("summary_zh", ""),
+        "intro": intro,
+        "intro_source": intro_source,
         "language": p.get("language", ""),
         "stars": _safe_int(p.get("stars")),
         "forks": _safe_int(p.get("forks")),
@@ -1273,6 +1587,7 @@ def _project_summary(p: dict) -> dict:
         "paths": (p.get("score") or {}).get("paths", []),
         "score_dims": (p.get("score") or {}).get("dims", {}),
         "readme": {
+            "intro": (p.get("readme") or {}).get("intro") or (p.get("readme") or {}).get("excerpt", ""),
             "has_zh": bool((p.get("readme") or {}).get("has_zh")),
             "has_docker": bool((p.get("readme") or {}).get("has_docker")),
             "has_demo": bool((p.get("readme") or {}).get("has_demo")),
@@ -1319,8 +1634,181 @@ def _link_last_page(resp) -> int:
     return 0
 
 
+_README_STOP_KEYS = (
+    "installation", "install", "setup", "getting started", "quick start", "quickstart",
+    "usage", "how to use", "features", "feature", "highlights", "key features",
+    "docs", "doc", "documentation", "table of contents", "contents",
+    "project structure", "directory structure", "structure", "architecture", "tech stack",
+    "screenshots", "screenshot", "demos", "demo", "examples", "example", "roadmap",
+    "changelog", "change log", "contributing", "contributions", "contribution",
+    "license", "licence", "acknowledgements", "acknowledgments", "faq", "requirements",
+    "prerequisites", "benchmark", "performance", "deployment", "deploy", "configuration",
+    "config", "environment variables", "testing", "tests", "sponsors", "sponsor", "contact",
+    "安装", "安装步骤", "安装指南", "安装教程", "快速开始", "快速上手", "使用方法", "使用说明", "使用指南", "用法",
+    "功能", "功能特性", "功能介绍", "主要功能", "核心功能", "核心特性", "特性", "特点", "亮点", "文档", "项目文档", "文档目录", "目录",
+    "项目结构", "目录结构", "架构", "系统架构", "技术架构", "技术栈", "截图", "界面截图", "演示",
+    "示例", "样例", "案例", "路线图", "更新日志", "变更日志", "贡献", "贡献指南", "参与贡献",
+    "许可", "许可证", "开源协议", "协议", "致谢", "鸣谢", "常见问题", "环境要求", "环境变量",
+    "配置", "配置说明", "部署", "部署方式", "运行", "启动", "测试", "基准", "性能", "赞助",
+    "联系", "联系方式", "star history",
+)
+
+
+def _is_intro_stop_heading(text: str) -> bool:
+    norm = re.sub(r"[^\w\u4e00-\u9fff&+\s-]", " ", text or "")
+    norm = re.sub(r"\s+", " ", norm).strip().lower()
+    if not norm:
+        return False
+    for key in _README_STOP_KEYS:
+        if norm == key or norm.startswith(key + " "):
+            return True
+        if re.match(r"[\u4e00-\u9fff]", key) and norm.startswith(key):
+            return True
+    return False
+
+
+def _looks_like_intro_prose(line: str) -> bool:
+    if len(line) < 10:
+        return False
+    cjk = len(re.findall(r"[\u4e00-\u9fff]", line))
+    words = len(re.findall(r"[A-Za-z][A-Za-z0-9'._-]*", line))
+    return cjk >= 5 or words >= 4
+
+
+def _normalize_intro_text(text: str) -> str:
+    text = re.sub(r"\s+", " ", text or "").strip()
+    text = re.sub(r"(?<=[\u4e00-\u9fff，。！？；：、）】》」』])\s+(?=[\u4e00-\u9fff，。！？；：、（【《「『])", "", text)
+    text = re.sub(r"\s+(?=[，。！？；：、])", "", text)
+    return text.strip()
+
+
+def _extract_readme_intro(md_text: str, limit: int = 300) -> str:
+    """从 README 抽取开头的项目介绍（跳过标题、徽章、目录、代码块与安装/功能等后续章节）"""
+    md = (md_text or "").replace("\r\n", "\n").replace("\r", "\n")
+    if not md.strip() or limit <= 0:
+        return ""
+    md = re.sub(r"<!--.*?-->", " ", md, flags=re.S)
+    md = re.sub(r"\A---\s*\n.*?\n---\s*\n", "", md, flags=re.S)
+    md = re.sub(r"```.*?```", "\n\n", md, flags=re.S)
+    md = re.sub(r"~~~.*?~~~", "\n\n", md, flags=re.S)
+    md = re.sub(r"<picture\b[^>]*>.*?</picture>", " ", md, flags=re.S | re.I)
+    md = re.sub(r"<a\b[^>]*>\s*<img\b[^>]*>\s*</a>", " ", md, flags=re.I)
+    md = re.sub(r"<img\b[^>]*>", " ", md, flags=re.I)
+
+    def _html_heading(m):
+        inner = re.sub(r"<[^>]+>", " ", m.group(2) or "").strip()
+        return "\n\n" + "#" * int(m.group(1)) + " " + inner + "\n\n"
+
+    md = re.sub(r"<h([1-6])\b[^>]*>(.*?)</h\1>", _html_heading, md, flags=re.S | re.I)
+    md = re.sub(r"<br\s*/?>", "\n", md, flags=re.I)
+    md = re.sub(
+        r"</?(?:p|div|center|section|article|header|footer|span|a|b|strong|em|i|u|small|sub|sup|"
+        r"code|pre|ul|ol|li|blockquote|table|tr|td|th|hr|details|summary|figure|figcaption)\b[^>]*>",
+        " ", md, flags=re.I,
+    )
+    md = html_lib.unescape(md)
+
+    paragraphs: list[str] = []
+    bullets: list[str] = []
+    cur: list[str] = []
+
+    def _flush() -> None:
+        nonlocal cur
+        if cur:
+            para = _normalize_intro_text(" ".join(cur))
+            if len(para) >= 10:
+                paragraphs.append(para)
+            cur = []
+
+    lines = md.splitlines()
+    for idx, raw in enumerate(lines):
+        raw_line = raw.strip()
+        if not raw_line:
+            _flush()
+            continue
+        # Setext 标题（=== / --- 下划线）与分隔线
+        if re.match(r"^(?:={3,}|-{3,}|\*{3,}|_{3,})$", raw_line):
+            continue
+        if idx + 1 < len(lines) and re.match(r"^\s*(?:={3,}|-{3,})\s*$", lines[idx + 1]):
+            continue
+        heading_match = re.match(r"^(#{1,6})\s+(.+?)\s*#*$", raw_line)
+        if heading_match:
+            _flush()
+            level = len(heading_match.group(1))
+            if level == 1:
+                continue
+            if _is_intro_stop_heading(heading_match.group(2)):
+                break
+            continue
+        # 徽章 / 图片 / HTML 残留行
+        if raw_line.startswith("![") or raw_line.startswith("[![") or raw_line.startswith("<"):
+            continue
+        if raw_line.startswith("|") or "](#" in raw_line:
+            continue
+        is_bullet = bool(re.match(r"^(?:[-*+]|\d+[.)])\s+", raw_line))
+        line = raw_line
+        line = re.sub(r"!\[[^\]]*\]\([^)]*\)", " ", line)
+        line = re.sub(r"\[!\[[^\]]*\]\([^)]*\)\]\([^)]*\)", " ", line)
+        line = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", line)
+        line = re.sub(r"\[([^\]]+)\]\[[^\]]*\]", r"\1", line)
+        line = re.sub(r"<https?://[^>]+>", " ", line)
+        line = re.sub(r"https?://\S+", " ", line)
+        if is_bullet:
+            line = re.sub(r"^\s*(?:[-*+]|\d+[.)])\s+", "", line)
+        line = re.sub(r"^\s*>\s*", "", line)
+        line = re.sub(r"(\*\*|__|\*|`)", "", line)
+        line = re.sub(r"\s+", " ", line).strip()
+        if not line or re.fullmatch(r"[\W_]+", line):
+            continue
+        # 语言切换导航 / 徽章文字残留 / 表格残留
+        if len(line) <= 80 and len(re.findall(r"[|·•]", line)) >= 2 and not re.search(r"[。.!?！？]", line):
+            continue
+        if len(line) <= 80 and re.fullmatch(
+            r"(?i)(?:(?:english|中文|简体中文|繁體中文|日本語|한국어|español|français|deutsch|русский)\s*[|·/]?\s*)+",
+            line,
+        ):
+            continue
+        if not _looks_like_intro_prose(line):
+            continue
+        if is_bullet:
+            if len(bullets) < 4 and re.search(r"[\u4e00-\u9fff]{4,}|\b[a-zA-Z]{3,}\s+[a-zA-Z]{3,}", line):
+                bullets.append(line)
+            continue
+        cur.append(line)
+        if sum(len(x) for x in cur) >= limit:
+            _flush()
+            break
+    _flush()
+
+    chosen: list[str] = []
+    total = 0
+    for para in paragraphs:
+        if chosen and total + len(para) > limit:
+            break
+        chosen.append(para)
+        total += len(para) + 1
+        if total >= min(limit, 160):
+            break
+    if not chosen and bullets:
+        btxt = _normalize_intro_text(" ".join(bullets[:3]))
+        if len(btxt) >= 10:
+            chosen = [btxt]
+    if not chosen:
+        return ""
+    intro = _normalize_intro_text(" ".join(chosen))
+    if len(intro) <= limit:
+        return intro
+    cut = intro[:limit]
+    ends = list(re.finditer(r"[。！？!?；;]|\.(?=\s|$)", cut))
+    if ends and ends[-1].end() >= max(30, limit // 2):
+        cut = cut[:ends[-1].end()]
+    else:
+        cut = cut[:limit - 1].rstrip() + "…"
+    return cut.strip()
+
+
 def analyze_readme(md_text: str) -> dict:
-    """从 README Markdown 提取低门槛事实：中文、安装命令、Docker、Demo、文档/示例"""
+    """从 README Markdown 提取低门槛事实：中文、安装命令、Docker、Demo、文档/示例、项目介绍"""
     md = md_text or ""
     head = md[:8000]
     cjk = len(re.findall(r"[\u4e00-\u9fff]", head))
@@ -1348,6 +1836,7 @@ def analyze_readme(md_text: str) -> dict:
         if sum(len(x) for x in lines) >= 500:
             break
     excerpt = " ".join(lines)[:320]
+    intro = _extract_readme_intro(md)
 
     install_cmds: list[str] = []
     for block in re.findall(r"```[a-zA-Z0-9_-]*\n(.*?)```", md, flags=re.S):
@@ -1380,7 +1869,7 @@ def analyze_readme(md_text: str) -> dict:
         re.search(r"docker\s+(run|compose)|docker-compose|dockerfile", low)
     )
     has_compose = "docker compose" in low or "docker-compose" in low
-    has_zh = bool(has_zh or re.search(r"[\u4e00-\u9fff]{4,}", excerpt))
+    has_zh = bool(has_zh or re.search(r"[\u4e00-\u9fff]{4,}", excerpt + " " + intro))
     demo_url = ""
     m = re.search(
         r"https?://[^\s)\"'>]*(?:demo|spaces\.huggingface\.co|huggingface\.co/spaces|modelscope\.cn/studios|"
@@ -1395,6 +1884,7 @@ def analyze_readme(md_text: str) -> dict:
     has_examples = bool(re.search(r"\bexamples?/|examples\b|示例|样例|tutorials?/", low))
     return {
         "excerpt": excerpt,
+        "intro": intro,
         "has_zh": has_zh,
         "install_cmds": install_cmds[:5],
         "has_docker": has_docker,
@@ -1486,7 +1976,7 @@ def enrich_project(project: dict, token: str = "", settings: dict | None = None)
 
     # README（raw）
     readme_data = {
-        "excerpt": "", "has_zh": False, "install_cmds": [], "has_docker": False, "has_compose": False,
+        "excerpt": "", "intro": "", "has_zh": False, "install_cmds": [], "has_docker": False, "has_compose": False,
         "has_demo": False, "has_docs": False, "has_examples": False, "has_env_example": False, "demo_url": "",
     }
     readme_md = ""
@@ -1575,6 +2065,8 @@ def enrich_project(project: dict, token: str = "", settings: dict | None = None)
                     if raw:
                         zh_analysis = analyze_readme(raw)
                         readme_data["excerpt"] = zh_analysis.get("excerpt") or readme_data.get("excerpt") or ""
+                        if zh_analysis.get("intro"):
+                            readme_data["intro"] = zh_analysis["intro"]
                         if zh_analysis.get("install_cmds"):
                             merged = list(readme_data.get("install_cmds") or [])
                             for c in zh_analysis["install_cmds"]:
@@ -1583,6 +2075,19 @@ def enrich_project(project: dict, token: str = "", settings: dict | None = None)
                             readme_data["install_cmds"] = merged[:5]
                         break
     project["readme"] = readme_data
+
+    # 项目介绍：优先 GitHub README 的介绍，没有则用仓库 About（description）
+    readme_intro = _clean_ws(readme_data.get("intro") or "")
+    description = _clean_ws(project.get("description") or "")
+    if readme_intro:
+        project["intro"] = readme_intro[:600]
+        project["intro_source"] = "readme"
+    elif description:
+        project["intro"] = description[:600]
+        project["intro_source"] = "about"
+    else:
+        project["intro"] = ""
+        project["intro_source"] = ""
 
     # 商业化信号
     hp = (project.get("homepage") or "").lower()
@@ -2151,7 +2656,16 @@ class OpenSourceTracker:
         count = max(1, min(20, _safe_int(settings.get("fetch_count"), 10)))
         backfill_days = src.get("backfill_days")
         backfill_days = _safe_int(backfill_days if backfill_days is not None else settings.get("default_backfill_days", 7), 7)
-        cutoff_ts = 0 if backfill_days <= 0 else now_ts - backfill_days * 86400
+        # 有效回溯窗口 = 源回溯窗口 ∩ 文章保留期：
+        # 1) 0（不限）时仍限制在保留期内，否则刚入库的历史文章会在本次 run 收尾的
+        #    _trim_articles 中被裁剪，下次运行又因 by_link 不存在而被重复抓取；
+        # 2) 显式指定的回溯天数小于保留期时按更窄的窗口执行。
+        retention_days = max(1, _safe_int(settings.get("retention_days"), 90))
+        # 预留 1 天安全边距：run 收尾时才执行 _trim_articles，避免边界文章入库后立刻被裁剪
+        retention_cutoff = now_ts - max(1, retention_days - 1) * 86400
+        backfill_cutoff = 0 if backfill_days <= 0 else now_ts - backfill_days * 86400
+        cutoff_ts = max(retention_cutoff, backfill_cutoff)
+        backfill_per_run = max(1, min(1000, _safe_int(settings.get("backfill_per_run"), 120)))
         reuse_enabled = bool(settings.get("reuse_article_cache", True))
 
         with _STORE_LOCK:
@@ -2188,6 +2702,8 @@ class OpenSourceTracker:
             content_html = ""
             content_source = ""
             content_missing = False
+            content_restricted = False
+            restricted_reason = ""
 
             # 1) 优先复用「文章下载」保存在本地的全文，不再请求微信
             if reuse_enabled:
@@ -2209,10 +2725,41 @@ class OpenSourceTracker:
                     logger.info("open_source content fetch failed: %s (%s)", norm, exc)
 
             plain = _strip_html(content_html) if content_html else ""
-            if content_html and len(plain) < 40 and digest:
+            if content_html:
+                restricted_reason = _restricted_content_reason(content_html, plain)
+                if restricted_reason:
+                    # 作者隐私设置/删除/违规：页面只有壳或错误文案，丢弃伪正文，不用它做抽取与摘要
+                    content_restricted = True
+                    content_source = "restricted"
+                    content_missing = False
+                    content_html = ""
+                    plain = ""
+                    logger.info("open_source content restricted: %s (%s)", norm, restricted_reason)
+            if content_html and not plain and digest:
+                plain = digest
+            elif not content_html and digest and not content_restricted:
                 plain = digest
 
             repos = extract_repos_from_html(content_html or (title + "\n" + digest), title=title, digest=digest)
+            # 正文受限 / 正文无仓库链接的文章：按已核实的补录映射补上仓库（显式标记 recovered，不冒充正文抽取）
+            rec = RECOVERY_MAP.get(norm)
+            recovered_info = None
+            if rec:
+                if rec.get("restricted") and not content_restricted:
+                    content_restricted = True
+                    restricted_reason = rec["restricted"]
+                    content_source = "restricted"
+                    content_missing = False
+                if not repos:
+                    rec_repos = _recovery_repos(rec)
+                    if rec_repos:
+                        repos = rec_repos
+                        recovered_info = {
+                            "source": "web_search",
+                            "note": rec.get("note", ""),
+                            "at": _iso_now(),
+                            "repos": [r["repo_id"] for r in rec_repos][:20],
+                        }
             ctx_all = " ".join(r.get("context", "") for r in repos)
             tags = classify_tags(
                 title=title, digest=digest, text=plain, context=ctx_all,
@@ -2234,23 +2781,19 @@ class OpenSourceTracker:
                 "fetched_at": _iso_now(),
                 "content_excerpt": plain[:4000] if plain else digest[:4000],
                 "content_missing": content_missing,
+                "content_restricted": content_restricted,
+                "restricted_reason": restricted_reason,
                 "content_source": content_source,
                 "projects": [r["repo_id"] for r in repos],
+                "recovered": recovered_info,
                 "tags": tags,
                 "article_type": atype,
                 "read": False,
                 "read_at": "",
             }
 
-            for repo in repos:
-                rid = repo["repo_id"]
-                p = projects.get(rid)
-                if p is None:
-                    p = new_project(repo, pub_iso, nickname, aid)
-                    projects[rid] = p
-                    new_projects += 1
-                _add_mention(p, article, repo, tags, pub_iso)
-                recompute_project_score(p, now_dt)
+            added_p, _ = _attach_repos(article, repos, projects, tags, pub_iso, now_dt, recovered=recovered_info)
+            new_projects += added_p
 
             articles.append(article)
             with _STORE_LOCK:
@@ -2273,14 +2816,15 @@ class OpenSourceTracker:
                     norm = normalize_wechat_url(art.get("link") or "")
                     if norm and norm not in deduped:
                         deduped[norm] = art
-                # 缓存里已有完整列表：按发布时间倒序取回溯窗口内的条目，
-                # 已追踪的直接跳过；单次最多处理 max_pages * count 条（与上游翻页上限一致）
+                # 缓存里已有完整列表：按发布时间倒序消费回溯窗口（含历史窗口）内的
+                # 未入库条目，已追踪的直接跳过；单次最多回填 backfill_per_run 篇，
+                # 剩余历史条目会在后续运行中继续补齐（已入库的会被 by_link 跳过）
                 ordered = sorted(
                     deduped.values(),
                     key=lambda a: _safe_int(a.get("update_time") or a.get("create_time") or a.get("publish_time")),
                     reverse=True,
                 )
-                cache_limit = max_pages * count
+                cache_limit = backfill_per_run
                 added_from_cache = 0
                 for art in ordered:
                     norm = normalize_wechat_url(art.get("link") or "")
@@ -2555,6 +3099,9 @@ def _article_brief(a: dict) -> dict:
         "projects": a.get("projects", []),
         "read": bool(a.get("read")),
         "content_missing": bool(a.get("content_missing")),
+        "content_restricted": bool(a.get("content_restricted")),
+        "restricted_reason": a.get("restricted_reason", ""),
+        "recovered": a.get("recovered") or None,
         "content_source": a.get("content_source", ""),
     }
 
@@ -2798,11 +3345,11 @@ def llm_insights(project: dict) -> dict:
             '{"summary":"一句话定位（中文，40字内）","highlights":["亮点1","亮点2","亮点3"],'
             '"audience":"适合人群/场景（40字内）","monetization":["变现建议1","变现建议2"],'
             '"risks":["风险1","风险2"]}\n\n'
-            f"仓库：{brief['full_name']}\n简介：{brief['description'] or brief['summary_zh']}\n"
+            f"仓库：{brief['full_name']}\n简介：{brief.get('intro') or brief['description'] or brief['summary_zh']}\n"
             f"语言：{brief['language']}；Stars：{brief['stars']}；标签：{'、'.join(brief['tags'])}\n"
             f"许可：{brief['license'].get('spdx') or '未声明'}（{brief['license'].get('commercial_risk')}）\n"
             f"机会分：{brief['score_total']}；阶段：{brief['heat_stage']}\n"
-            f"README 摘要：{(project.get('readme') or {}).get('excerpt', '')[:900]}\n"
+            f"README 摘要：{((project.get('readme') or {}).get('intro') or (project.get('readme') or {}).get('excerpt', ''))[:900]}\n"
             f"安装命令：{(project.get('readme') or {}).get('install_cmds', [])[:4]}"
         ),
     }
@@ -2871,7 +3418,8 @@ def build_card_markdown(project: dict) -> str:
 
     title = project.get("full_name") or project.get("repo_id", "")
     lines = [f"# {title}", ""]
-    summary = ai.get("summary") or project.get("summary_zh") or project.get("description") or "（暂无简介）"
+    intro, _intro_source = project_intro(project)
+    summary = ai.get("summary") or intro or "（暂无简介）"
     lines.append(f"> {summary}")
     lines.append("")
     lines.append(f"- 仓库：{project.get('url', '')}")
@@ -3185,7 +3733,9 @@ def _filter_projects(args) -> list[dict]:
             continue
         if q:
             hay = " ".join([
-                p.get("full_name") or "", p.get("description") or "", p.get("summary_zh") or "",
+                p.get("full_name") or "", p.get("intro") or "",
+                (p.get("readme") or {}).get("intro") or "",
+                p.get("description") or "", p.get("summary_zh") or "",
                 " ".join(p.get("tags") or []), p.get("language") or "",
             ]).lower()
             if q not in hay:
@@ -3392,6 +3942,7 @@ def api_project_detail():
     data["alerts"] = [a for a in compute_alerts({repo_id: p})]
     data["related"] = _related_projects(p, projects)
     data["brief"] = _project_summary(p)
+    data["intro"], data["intro_source"] = project_intro(p)
     return jsonify({"project": data, "related": data["related"]})
 
 
@@ -3836,7 +4387,7 @@ def _collections_markdown(col: dict, projects: dict[str, dict]) -> str:
         b = _project_brief(p)
         lines.append(f"## {idx}. {b['full_name']}")
         lines.append("")
-        lines.append(f"- 定位：{b.get('summary_zh') or b.get('description') or '待补充'}")
+        lines.append(f"- 定位：{b.get('intro') or b.get('description') or b.get('summary_zh') or '待补充'}")
         lines.append(f"- 仓库：{b.get('url')} · ⭐ {_fmt_stars(b.get('stars'))} · 机会分 {b.get('score_total', 0)}")
         lines.append(
             f"- 标签：{'、'.join(b.get('tags', [])[:5]) or '未分类'} · "
@@ -3870,7 +4421,7 @@ def api_export():
                 "repo_id", "full_name", "url", "platform", "language", "stars", "star_gain_7d",
                 "star_pct_7d", "license", "license_risk", "opportunity_score", "heat_stage",
                 "pipeline_stage", "priority", "tags", "first_seen", "last_seen", "mention_count",
-                "source_accounts", "description", "summary_zh", "homepage",
+                "source_accounts", "description", "summary_zh", "intro", "intro_source", "homepage",
             ]
             rows = []
             for p in items:
@@ -3881,7 +4432,8 @@ def api_export():
                     b["license"].get("commercial_risk", ""), b["score_total"], b["heat_stage"],
                     b["pipeline_stage"], b["priority"], " / ".join(b["tags"]),
                     b["first_seen"], b["last_seen"], b["mention_count"],
-                    " / ".join(b["source_accounts"]), b["description"], b["summary_zh"], b["homepage"],
+                    " / ".join(b["source_accounts"]), b["description"], b["summary_zh"],
+                    b.get("intro", ""), b.get("intro_source", ""), b["homepage"],
                 ])
             return _csv_response(rows, headers, f"open-source-projects-{stamp}.csv")
         lines = [
@@ -4012,6 +4564,7 @@ def api_settings_save():
         ("fetch_count", 1, 20),
         ("max_pages", 1, 20),
         ("default_backfill_days", 0, 365),
+        ("backfill_per_run", 1, 1000),
         ("enrich_per_run", 1, 100),
         ("retention_days", 1, 3650),
         ("max_articles", 100, 20000),

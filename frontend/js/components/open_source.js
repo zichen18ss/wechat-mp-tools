@@ -340,7 +340,7 @@ const OpenSourcePage = {
     projectChip(p) {
         const gain = Number(p.star_gain_7d) > 0
             ? `<span class="os-chip-gain" title="近 ${p.star_span_days || 7} 日新增 Star">+${this.fmtStars(p.star_gain_7d)}</span>` : '';
-        return `<button class="os-proj-chip" title="${this.esc(p.description || p.summary_zh || '')}" onclick="OpenSourcePage.openDrawer('${p.repo_id}')">
+        return `<button class="os-proj-chip" title="${this.esc(p.intro || p.description || p.summary_zh || '')}" onclick="OpenSourcePage.openDrawer('${p.repo_id}')">
             <span class="os-chip-name">${this.esc(p.full_name)}</span>
             <span class="os-chip-star">★ ${this.fmtStars(p.stars)}</span>${gain}
             <span class="os-chip-score ${this.scoreClass(p.score_total)}">${p.score_total}</span>
@@ -351,13 +351,22 @@ const OpenSourcePage = {
         const tags = (a.tags || []).map(t => `<span class="os-tag">${this.esc(t)}</span>`).join('');
         const projs = (a.projects_info || []).map(p => this.projectChip(p)).join('');
         const missing = a.content_missing ? '<span class="os-badge os-badge-warn">未取到正文</span>' : '';
+        const restricted = a.content_restricted
+            ? `<span class="os-badge os-badge-warn" title="${this.esc(a.restricted_reason || '作者隐私设置限制')}">正文受限</span>`
+            : '';
+        const recovered = a.recovered && a.recovered.source === 'web_search'
+            ? '<span class="os-badge os-badge-info" title="正文受作者隐私限制，项目链接通过公开检索补全">检索补全项目</span>'
+            : '';
         const reused = a.content_source === 'local_download' ? '<span class="os-badge os-badge-ok" title="正文复用文章下载中已保存的本地全文，未重复请求微信">复用已下载</span>' : '';
+        let emptyHint = '本文未识别到 GitHub 等仓库链接';
+        if (a.content_restricted) emptyHint = '正文受作者隐私设置限制无法读取；可点「原文」在微信内查看';
+        else if (a.content_missing) emptyHint = '正文抓取失败（可能触发微信验证），可稍后重试';
         return `<article class="card os-article${a.read ? ' is-read' : ''}">
             <div class="os-article-top">
                 <div class="os-article-meta">
                     <span class="os-account">${this.esc(a.account)}</span>
                     <span class="os-article-type">${this.esc(a.article_type || '')}</span>
-                    ${missing}${reused}
+                    ${missing}${restricted}${recovered}${reused}
                     <span class="os-time" title="${this.esc(a.publish_date || '')}">${this.esc(this.fmtArticleTime(a))}</span>
                 </div>
                 <div class="os-article-actions">
@@ -368,7 +377,8 @@ const OpenSourcePage = {
             <h3 class="os-article-title"><a href="${this.esc(a.link)}" target="_blank" rel="noopener">${this.esc(a.title)}</a></h3>
             ${a.digest ? `<p class="os-article-digest">${this.esc(a.digest)}</p>` : ''}
             ${tags ? `<div class="os-tags">${tags}</div>` : ''}
-            ${projs ? `<div class="os-proj-chips">${projs}</div>` : '<div class="os-hint">本文未识别到 GitHub 等仓库链接</div>'}
+            ${projs ? `<div class="os-proj-chips">${projs}</div>` : `<div class="os-hint">${emptyHint}</div>`}
+            ${a.recovered && a.recovered.note ? `<div class="os-hint">${this.esc(a.recovered.note)}</div>` : ''}
         </article>`;
     },
 
@@ -605,7 +615,7 @@ const OpenSourcePage = {
         const checked = this.state.selected[p.repo_id] ? ' checked' : '';
         const stageOpts = this.state.pipelineStages.map(s => `<option value="${s.key}"${(p.pipeline_stage || 'inbox') === s.key ? ' selected' : ''}>${s.label}</option>`).join('');
         const risk = (p.license && p.license.commercial_risk) || 'unknown';
-        const desc = p.summary_zh || p.description || '暂无简介';
+        const desc = p.intro || p.description || p.summary_zh || '暂无简介';
         const metaWarn = p.meta_status !== 'ok' ? '<span class="os-badge os-badge-muted" title="尚未补全 GitHub 元数据">元数据待补全</span>' : '';
         return `<div class="card os-proj-card${p.watched ? ' is-watched' : ''}">
             <div class="os-proj-head">
@@ -1049,9 +1059,10 @@ const OpenSourcePage = {
                     </div>
                 </div>
                 <div class="os-source-actions">
-                    <label class="os-backfill">回溯 <input type="number" min="0" max="365" class="form-input os-num-input" id="os-src-days-${idx}" value="${src.backfill_days === undefined ? 7 : src.backfill_days}" title="0 表示不限"> 天
+                    <label class="os-backfill" title="回溯天数：0 表示不限（仍受文章保留天数限制）">回溯 <input type="number" min="0" max="365" class="form-input os-num-input" id="os-src-days-${idx}" value="${src.backfill_days === undefined ? 7 : src.backfill_days}" title="0 表示不限"> 天
                         <button class="btn btn-secondary btn-sm" onclick="OpenSourcePage.saveBackfill(${idx})">保存</button>
                     </label>
+                    <button class="btn btn-secondary btn-sm" title="把回溯设为不限并立即抓取 #articles 中已缓存的历史文章" onclick="OpenSourcePage.backfillSourceHistory(${idx})">回填历史</button>
                     <button class="btn btn-secondary btn-sm" onclick="OpenSourcePage.runSource('${this.esc(src.fakeid)}')">抓取</button>
                     <button class="btn btn-secondary btn-sm" onclick="OpenSourcePage.deleteSource(${idx})">删除</button>
                 </div>
@@ -1091,7 +1102,8 @@ const OpenSourcePage = {
                     ${setting('抓取间隔（分钟）', `<input class="form-input" type="number" min="5" max="1440" id="os-set-interval" value="${Number(s.interval_minutes) || 60}">`)}
                     ${setting('每次抓取条数', `<input class="form-input" type="number" min="1" max="20" id="os-set-count" value="${Number(s.fetch_count) || 10}">`)}
                     ${setting('最大翻页数', `<input class="form-input" type="number" min="1" max="20" id="os-set-pages" value="${Number(s.max_pages) || 5}">`)}
-                    ${setting('默认回溯天数', `<input class="form-input" type="number" min="0" max="365" id="os-set-backfill" value="${s.default_backfill_days === undefined ? 7 : s.default_backfill_days}">`, '新追踪源默认回溯天数，0 表示不限')}
+                    ${setting('默认回溯天数', `<input class="form-input" type="number" min="0" max="365" id="os-set-backfill" value="${s.default_backfill_days === undefined ? 7 : s.default_backfill_days}">`, '新追踪源默认回溯天数，0 表示不限（仍受文章保留天数限制）')}
+                    ${setting('单次回填上限（篇）', `<input class="form-input" type="number" min="1" max="1000" id="os-set-backfill-max" value="${Number(s.backfill_per_run) || 120}">`, '一次抓取最多从 #articles 列表缓存入库的文章数，历史多时分多次补齐')}
                     ${setting('单次补全元数据上限', `<input class="form-input" type="number" min="1" max="100" id="os-set-enrich" value="${Number(s.enrich_per_run) || 12}">`)}
                     ${setting('文章保留天数', `<input class="form-input" type="number" min="1" max="3650" id="os-set-retention" value="${Number(s.retention_days) || 90}">`)}
                     ${setting('复用文章下载缓存', `<label class="os-check"><input type="checkbox" id="os-set-reuse-cache"${s.reuse_article_cache === undefined || s.reuse_article_cache ? ' checked' : ''}> 优先复用「文章下载」已抓取的列表与已下载全文</label>`, '已下载过全文的文章不再请求微信；列表缓存新鲜时跳过上游翻页')}
@@ -1209,6 +1221,21 @@ const OpenSourcePage = {
         }
     },
 
+    async backfillSourceHistory(idx) {
+        const src = (this.state.sources || [])[idx];
+        if (!src) return;
+        try {
+            await API.openSource.updateSource({ fakeid: src.fakeid, backfill_days: 0 });
+            src.backfill_days = 0;
+            const input = document.getElementById('os-src-days-' + idx);
+            if (input) input.value = 0;
+            Toast.info(`已开始回填「${src.nickname || src.fakeid}」历史文章（回溯不限，受文章保留天数限制）`);
+            await this.runSource(src.fakeid);
+        } catch (err) {
+            Toast.error(err.message || '回填失败');
+        }
+    },
+
     async runSource(fakeid) {
         try {
             const res = await API.openSource.run(fakeid);
@@ -1248,6 +1275,7 @@ const OpenSourcePage = {
             fetch_count: num('os-set-count', 10),
             max_pages: num('os-set-pages', 5),
             default_backfill_days: num('os-set-backfill', 7),
+            backfill_per_run: num('os-set-backfill-max', 120),
             enrich_per_run: num('os-set-enrich', 12),
             retention_days: num('os-set-retention', 90),
             reuse_article_cache: checked('os-set-reuse-cache'),
@@ -1419,12 +1447,20 @@ const OpenSourcePage = {
 
         const metaWarn = p.meta_status !== 'ok'
             ? `<div class="os-meta-warn">${p.meta_status === 'pending' ? '尚未补全 GitHub 元数据（Stars / README / License 为初始状态），可点击「刷新元数据」。' : (p.meta_status === 'rate_limited' ? 'GitHub API 限流，元数据尚未补全，稍后重试或配置 Token。' : '元数据补全失败：' + this.esc(p.meta_error || p.meta_status || ''))}</div>` : '';
+        const intro = p.intro || p.description || p.summary_zh || '暂无简介';
+        const introSrc = p.intro_source || (p.intro ? 'readme' : (p.description ? 'about' : (p.summary_zh ? 'article' : '')));
+        const aboutDiff = p.description && p.description !== intro ? p.description : '';
+        const introHint = introSrc === 'readme'
+            ? `<div class="os-hint">项目介绍来自 GitHub README${aboutDiff ? ` · GitHub About：${this.esc(aboutDiff)}` : ''}</div>`
+            : (introSrc === 'about'
+                ? '<div class="os-hint">项目介绍来自 GitHub About（未从 README 提取到简介）</div>'
+                : (introSrc === 'article' ? '<div class="os-hint">暂无 README / About 简介，暂用文章摘要</div>' : ''));
 
         return `
             <section class="os-dr-section">
                 <h4>定位</h4>
-                <p class="os-dr-summary">${this.esc((ai && ai.summary) || p.summary_zh || p.description || '暂无简介')}</p>
-                ${p.summary_zh && p.description ? `<div class="os-hint">仓库描述：${this.esc(p.description)}</div>` : ''}
+                <p class="os-dr-summary">${this.esc(intro)}</p>
+                ${introHint}
                 ${metaWarn}
             </section>
             <section class="os-dr-section">
@@ -1720,7 +1756,7 @@ const OpenSourcePage = {
             ['标签', p => (p.tags || []).slice(0, 4).map(t => `<span class="os-tag os-tag-mini">${this.esc(t)}</span>`).join(' ') || '-'],
             ['变现路径', p => this.esc(((p.paths || [])[1] || (p.paths || [])[0] || {}).path || '-')],
             ['来源公众号', p => this.esc((p.source_accounts || []).join('、') || '-')],
-            ['简介', p => `<span class="os-compare-desc">${this.esc(p.summary_zh || p.description || '-')}</span>`],
+            ['简介', p => `<span class="os-compare-desc">${this.esc(p.intro || p.description || p.summary_zh || '-')}</span>`],
         ];
         const head = items.map(p => `<th><a href="${this.esc(p.url)}" target="_blank" rel="noopener">${this.esc(p.full_name)}</a><div class="os-hint">${this.esc(p.pipeline_stage ? this.pipelineLabel(p.pipeline_stage) : '')}</div></th>`).join('');
         const body = rows.map(r => `<tr><td class="os-compare-label">${r[0]}</td>${items.map(p => `<td>${r[1](p)}</td>`).join('')}</tr>`).join('');

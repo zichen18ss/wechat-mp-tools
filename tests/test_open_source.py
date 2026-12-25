@@ -112,6 +112,8 @@ def test_readme_analysis():
     )
     r = os_.analyze_readme(md)
     assert r["has_zh"] is True
+    assert r["intro"] == "一个中文开源工具，支持 Docker 部署。"
+    assert "快速开始" not in r["intro"] and "pip install" not in r["intro"]
     assert r["has_docker"] is True
     assert r["has_compose"] is True
     assert r["has_demo"] is True
@@ -119,6 +121,42 @@ def test_readme_analysis():
     assert "pip install -r requirements.txt" in r["install_cmds"]
     assert "docker compose up -d" in r["install_cmds"]
     assert r["has_docs"] and r["has_examples"]
+
+
+def test_readme_intro_skips_nav_badges_and_sections():
+    md = (
+        '<h1 align="center">Orca</h1>\n'
+        '<p align="center">\n'
+        '  <a href="https://x"><img src="https://img.shields.io/badge/build-passing-green"></a>\n'
+        '</p>\n'
+        '<p align="center">English | 中文 | 日本語 | 한국어 | Español | Français</p>\n\n'
+        "Orca lets you run a fleet of bots with one command. It is built for reliable automation.\n\n"
+        "## Table of Contents\n"
+        "- [Features](#features)\n"
+        "- [Installation](#installation)\n\n"
+        "## Features\n"
+        "- Fast runner\n"
+        "```bash\npip install orca\n```\n"
+    )
+    intro = os_.analyze_readme(md)["intro"]
+    assert intro.startswith("Orca lets you run a fleet of bots")
+    assert "English" not in intro and "Table of Contents" not in intro
+    assert "Features" not in intro and "pip install" not in intro
+
+    bullet_md = (
+        "# Foo\n"
+        "- A fast CLI for converting documents.\n"
+        "- Supports batch processing and plugins.\n"
+        "- Works offline with no server required.\n\n"
+        "## Installation\npip install foo\n"
+    )
+    bintro = os_.analyze_readme(bullet_md)["intro"]
+    assert "A fast CLI for converting documents." in bintro
+    assert "pip install" not in bintro
+
+    # 只有 Features 章节、没有开头介绍的 README → 返回空，交由 About 兜底
+    only_features = "# Bar\n## Features\n- one feature\n- two feature\n"
+    assert os_.analyze_readme(only_features)["intro"] == ""
 
 
 # ── 许可与评分 ───────────────────────────────────────────────
@@ -178,6 +216,7 @@ def test_score_and_card(monkeypatch):
 
     card = os_.build_card_markdown(p)
     assert "# Acme/agent" in card
+    assert "> 一个 Agent 框架" in card
     assert "## 商业价值评估" in card
     assert "pip install acme-agent" in card
     assert "启发式" in card
@@ -380,6 +419,10 @@ def test_enrich_project_with_mock_github(monkeypatch):
     assert p["stars"] == 2300 and p["forks"] == 210
     assert p["license"]["commercial_risk"] == "low"
     assert p["readme"]["has_zh"] is True
+    assert p["readme"]["intro"] == "本地部署的 Agent 框架，支持 MCP 与 RAG。"
+    assert p["intro"] == "本地部署的 Agent 框架，支持 MCP 与 RAG。"
+    assert p["intro_source"] == "readme"
+    assert os_._project_summary(p)["intro"] == "本地部署的 Agent 框架，支持 MCP 与 RAG。"
     assert p["readme"]["has_docker"] is True and p["readme"]["has_demo"] is True
     assert p["readme"]["has_docs"] and p["readme"]["has_examples"] and p["readme"]["has_env_example"]
     assert p["releases_count"] == 8 and p["contributors_count"] == 37
@@ -391,6 +434,45 @@ def test_enrich_project_with_mock_github(monkeypatch):
     assert p["license_baseline"]["spdx"] == "mit"
     assert any("mcp" in t.lower() for t in p["topics"])
     assert len([c for c in calls if "/repos/Acme/agent" in c]) >= 5
+
+
+def test_enrich_intro_falls_back_to_about(monkeypatch):
+    now = os_._now_dt()
+    p = os_.new_project(
+        {"repo_id": "github:acme/cli", "platform": "github", "owner": "Acme", "name": "cli",
+         "url": "https://github.com/Acme/cli", "kind": "repo"},
+        pub_iso=now.isoformat(timespec="seconds"), account="开源星探", article_id="a1",
+    )
+    p["tags"] = ["工具/CLI"]
+    p["tag_freq"] = {"工具/CLI": 1}
+
+    def fake_gh(url, token="", accept=None, timeout=10):
+        if url.endswith("/repos/Acme/cli"):
+            return {"ok": True, "status": 200, "resp": _FakeResp(json_data={
+                "id": 7, "full_name": "Acme/cli", "html_url": "https://github.com/Acme/cli",
+                "description": "A tiny CLI for demos", "language": "Go", "topics": [],
+                "stargazers_count": 120, "forks_count": 5, "open_issues_count": 1,
+                "subscribers_count": 2, "created_at": "2025-01-01T00:00:00Z",
+                "pushed_at": now.isoformat() + "Z", "updated_at": now.isoformat() + "Z",
+                "archived": False, "fork": False, "default_branch": "main",
+                "homepage": "", "license": None, "owner": {"type": "User", "avatar_url": ""},
+            })}
+        return {"ok": False, "status": 404, "error": "not_found", "resp": _FakeResp(404), "rate_limited": False}
+
+    monkeypatch.setattr(os_, "_gh_api", fake_gh)
+    ok, status = os_.enrich_project(p, token="")
+    assert ok is True and status == "ok"
+    assert p["intro"] == "A tiny CLI for demos"
+    assert p["intro_source"] == "about"
+    assert p["readme"]["intro"] == ""
+    assert os_.project_intro(p) == ("A tiny CLI for demos", "about")
+    assert os_._project_summary(p)["intro_source"] == "about"
+
+    # 旧数据兼容：无 README 时优先 About，其次文章摘要
+    legacy = {"description": "Old about", "summary_zh": "文章摘要", "readme": {"excerpt": ""}}
+    assert os_.project_intro(legacy) == ("Old about", "about")
+    legacy2 = {"description": "", "summary_zh": "文章摘要", "readme": {}}
+    assert os_.project_intro(legacy2) == ("文章摘要", "article")
 
 
 def test_enrich_rate_limited(monkeypatch):
@@ -518,7 +600,11 @@ def test_api_flow(env, client):
     r = client.get("/api/open-source/projects?tag=Agent&sort=score")
     lst = r.get_json()
     assert lst["total"] == 1 and lst["items"][0]["full_name"] == "Acme/agent"
+    assert lst["items"][0]["intro"] == "Agent framework"
+    assert lst["items"][0]["intro_source"] == "about"
     assert lst["facets"]["languages"][0]["language"] == "Python"
+    r = client.get("/api/open-source/projects?q=framework")
+    assert r.get_json()["total"] == 1
     r = client.get("/api/open-source/projects?q=nomatch")
     assert r.get_json()["total"] == 0
 
@@ -526,6 +612,8 @@ def test_api_flow(env, client):
     r = client.get("/api/open-source/project?repo_id=github:acme/agent")
     detail = r.get_json()
     assert detail["project"]["repo_id"] == "github:acme/agent"
+    assert detail["project"]["intro"] == "Agent framework"
+    assert detail["project"]["brief"]["intro"] == "Agent framework"
     assert "related" in detail
     r = client.get("/api/open-source/project/card?repo_id=github:acme/agent")
     assert "# Acme/agent" in r.get_json()["markdown"]
@@ -849,3 +937,271 @@ def test_sync_stale_cache_still_falls_back_to_upstream(env, monkeypatch):
     assert res["run"]["sources"][0]["list_from_cache"] is False
     assert upstream_calls == [0]  # 缓存过期仍会翻上游
     assert len(os_._load_articles()) == 2
+
+
+# ── 历史文章回填（#articles 缓存早于默认 7 天窗口） ──────────
+
+def test_sync_backfills_history_beyond_legacy_per_run_limit(env, monkeypatch):
+    """回溯不限时，单次可回填超过旧上限 max_pages*count(=50) 的历史缓存条目"""
+    now = int(time.time())
+    cache_articles = [
+        {
+            "title": f"历史文章 {i}",
+            "link": f"https://mp.weixin.qq.com/s/history{i:024d}",
+            "digest": f"github.com/Acme/Hist-{i} 工具",
+            "update_time": now - i * 86400,
+            "id": f"rev-h{i}",
+        }
+        for i in range(60)
+    ]
+    monkeypatch.setattr(os_, "_load_article_cache_snapshot", lambda fakeid: {
+        "articles": cache_articles, "fresh": True, "updated_at": os_._iso_now(),
+    })
+
+    def forbid_upstream(*a, **k):
+        raise AssertionError("缓存新鲜时不应请求上游列表")
+
+    monkeypatch.setattr(articles_mod, "_fetch_articles_page", forbid_upstream)
+    monkeypatch.setattr(
+        articles_mod, "fetch_article_detail_content",
+        lambda url, review_id="": f'<div id="js_content"><p>正文 github.com/Acme/Hist-{review_id[5:]} 开源项目</p></div>',
+    )
+    monkeypatch.setattr(os_, "_sleep", lambda s: None)
+    os_._save_sources([{"fakeid": "FAKE_HIST", "nickname": "开源AI项目落地", "enabled": True, "backfill_days": 0}])
+
+    res = os_.tracker.run_sync(trigger="test")
+    run = res["run"]
+    assert run["new_articles"] == 60
+    assert run["reused_list"] == 60
+    assert run["sources"][0]["list_from_cache"] is True
+    # 保留期默认 90 天，60 天内的历史文章不会被裁剪
+    assert len(os_._load_articles()) == 60
+    assert "github:acme/hist-0" in os_._load_projects()
+    assert "github:acme/hist-59" in os_._load_projects()
+
+
+def test_sync_backfill_per_run_cap_continues_next_run(env, monkeypatch):
+    """backfill_per_run 限制单次回填量，剩余历史由下次运行继续补齐"""
+    now = int(time.time())
+    os_.save_os_settings({
+        "github_enrich_enabled": False, "interval_minutes": 60, "backfill_per_run": 5,
+    })
+    cache_articles = [
+        {
+            "title": f"历史文章 {i}",
+            "link": f"https://mp.weixin.qq.com/s/capitem{i:025d}",
+            "digest": "github.com/Acme/Cap-Tool 开源工具",
+            "update_time": now - i * 3600,
+            "id": f"rev-c{i}",
+        }
+        for i in range(12)
+    ]
+    monkeypatch.setattr(os_, "_load_article_cache_snapshot", lambda fakeid: {
+        "articles": cache_articles, "fresh": True, "updated_at": os_._iso_now(),
+    })
+    monkeypatch.setattr(
+        articles_mod, "fetch_article_detail_content",
+        lambda url, review_id="": '<div id="js_content"><p>测试正文 github.com/Acme/Cap-Tool 开源项目</p></div>',
+    )
+    monkeypatch.setattr(os_, "_sleep", lambda s: None)
+    os_._save_sources([{"fakeid": "FAKE_CAP", "nickname": "开源星探", "enabled": True, "backfill_days": 0}])
+
+    r1 = os_.tracker.run_sync(trigger="test")
+    assert r1["run"]["new_articles"] == 5
+    r2 = os_.tracker.run_sync(trigger="test")
+    assert r2["run"]["new_articles"] == 5
+    r3 = os_.tracker.run_sync(trigger="test")
+    assert r3["run"]["new_articles"] == 2
+    assert len(os_._load_articles()) == 12
+    assert os_._load_projects()["github:acme/cap-tool"]["mention_count"] == 12
+
+
+def test_backfill_window_respects_retention_and_source_window(env, monkeypatch):
+    """回溯不限仍受文章保留期约束；显式回溯天数小于窗口时按源设置排除"""
+    now = int(time.time())
+    os_.save_os_settings({
+        "github_enrich_enabled": False, "interval_minutes": 60,
+        "retention_days": 30, "backfill_per_run": 50,
+    })
+    old_art = {
+        "title": "保留期外文章", "link": "https://mp.weixin.qq.com/s/oldretention1234567890",
+        "digest": "github.com/Acme/Old-Tool 工具", "update_time": now - 45 * 86400, "id": "rev-old",
+    }
+    recent_art = {
+        "title": "近期文章", "link": "https://mp.weixin.qq.com/s/recentwithin12345678901",
+        "digest": "github.com/Acme/New-Tool 工具", "update_time": now - 5 * 86400, "id": "rev-new",
+    }
+    monkeypatch.setattr(os_, "_load_article_cache_snapshot", lambda fakeid: {
+        "articles": [old_art, recent_art], "fresh": True, "updated_at": os_._iso_now(),
+    })
+    monkeypatch.setattr(
+        articles_mod, "fetch_article_detail_content",
+        lambda url, review_id="": f'<div id="js_content"><p>正文 github.com/Acme/Hist-{review_id} 开源项目</p></div>',
+    )
+    monkeypatch.setattr(os_, "_sleep", lambda s: None)
+    os_._save_sources([{"fakeid": "FAKE_RET", "nickname": "开源星探", "enabled": True, "backfill_days": 0}])
+
+    res = os_.tracker.run_sync(trigger="test")
+    assert res["run"]["new_articles"] == 1
+    assert [a["title"] for a in os_._load_articles()] == ["近期文章"]
+    assert "github:acme/old-tool" not in os_._load_projects()
+    # 再次运行不会重复抓取保留期外文章
+    res2 = os_.tracker.run_sync(trigger="test")
+    assert res2["run"]["new_articles"] == 0
+
+    # 显式回溯 3 天：5 天前的文章被源窗口排除
+    os_._save_articles([])
+    os_._save_sources([{"fakeid": "FAKE_WIN", "nickname": "开源星探", "enabled": True, "backfill_days": 3}])
+    res3 = os_.tracker.run_sync(trigger="test")
+    assert res3["run"]["new_articles"] == 0
+    assert os_._load_articles() == []
+
+
+def test_settings_backfill_per_run_api(env, client):
+    r = client.post("/api/open-source/settings", json={"backfill_per_run": 200})
+    assert r.status_code == 200
+    assert r.get_json()["settings"]["backfill_per_run"] == 200
+    assert os_.get_os_settings()["backfill_per_run"] == 200
+    # 越界收敛
+    client.post("/api/open-source/settings", json={"backfill_per_run": 0})
+    assert os_.get_os_settings()["backfill_per_run"] == 1
+    client.post("/api/open-source/settings", json={"backfill_per_run": 99999})
+    assert os_.get_os_settings()["backfill_per_run"] == 1000
+
+
+# ── 代码块抽取 / 正文受限 / 检索补全 ─────────────────────────────
+
+def test_extract_repos_from_wechat_code_block_splits_highlights():
+    """微信把代码块里的链接拆进语法高亮 span，去标签时必须还原连续文本"""
+    html = (
+        '<div id="js_content"><p>项目地址见代码块：</p>'
+        '<pre class="code-snippet__js"><code>'
+        '<span leaf="">https:<span class="code-snippet__regexp">//gi</span>thub.com/'
+        'zhongerxin/iPhone-<span class="code-snippet__keyword">use</span></span></code></pre>'
+        '</div>'
+    )
+    repos = os_.extract_repos_from_html(html, title="让Codex操控iPhone", digest="")
+    assert [r["repo_id"] for r in repos] == ["github:zhongerxin/iphone-use"]
+
+
+def test_restricted_content_reason_detects_privacy_shell():
+    shell = (
+        '<html><body><div id="app"></div>'
+        '<script src="https://res.wx.qq.com/private.my2jyfis123.js"></script>'
+        '<script>window.appmsg = {}</script></body></html>'
+    )
+    assert "隐私设置" in os_._restricted_content_reason(shell, "视频 小程序 赞")
+    # 正常正文页不判受限
+    normal = '<div id="js_content"><p>正文内容，项目 github.com/foo/bar</p></div>'
+    assert os_._restricted_content_reason(normal, "正文内容") == ""
+    # 页面直接给出受限文案
+    assert "根据作者隐私设置" in os_._restricted_content_reason(
+        '<div id="js_content"><p>根据作者隐私设置，无法查看该内容</p></div>', ""
+    )
+
+
+def test_sync_marks_restricted_and_recovers_mapped_projects(env, monkeypatch):
+    """受限文章：标记 content_restricted、丢弃伪正文，并按 RECOVERY_MAP 补录项目"""
+    now = int(time.time())
+    restricted_link = "https://mp.weixin.qq.com/s/1mfM09l2kitu6BMY8vv7yw"  # 2026-09-28 映射条目（受限 + 仓库）
+    normal_link = "https://mp.weixin.qq.com/s/empty-restricted-unmapped-0001"
+    cache_articles = [
+        {"title": "自媒体 AI 讲解视频 skill 开源了", "link": restricted_link,
+         "digest": "", "update_time": now - 3600, "id": "rev-1"},
+        {"title": "普通受限文章", "link": normal_link,
+         "digest": "", "update_time": now - 1800, "id": "rev-2"},
+    ]
+    monkeypatch.setattr(os_, "_load_article_cache_snapshot", lambda fakeid: {
+        "articles": cache_articles, "fresh": True, "updated_at": os_._iso_now(),
+    })
+
+    def fake_fetch(url, review_id=""):
+        if "empty-restricted" in url:
+            return '<div id="js_content"><p>根据作者隐私设置，无法查看该内容</p></div>'
+        return ('<html><body><div id="app"></div>'
+                '<script src="https://res.wx.qq.com/private.my2jyfis.js"></script></body></html>')
+
+    monkeypatch.setattr(articles_mod, "fetch_article_detail_content", fake_fetch)
+    monkeypatch.setattr(os_, "_sleep", lambda s: None)
+    os_.save_os_settings({"github_enrich_enabled": False, "interval_minutes": 60,
+                          "backfill_per_run": 50, "default_backfill_days": 0})
+    os_._save_sources([{"fakeid": "FAKE_R", "nickname": "开源AI项目落地", "enabled": True, "backfill_days": 0}])
+
+    res = os_.tracker.run_sync(trigger="test")
+    assert res["run"]["new_articles"] == 2
+    arts = {a["link"]: a for a in os_._load_articles()}
+    mapped = arts[restricted_link]
+    assert mapped["content_restricted"] is True
+    assert "隐私设置" in mapped["restricted_reason"]
+    assert mapped["content_source"] == "restricted"
+    assert "轻点两下" not in mapped.get("content_excerpt", "")
+    assert mapped["projects"] == ["github:vincentwei1021/anything2explainer"]
+    assert mapped["recovered"]["source"] == "web_search"
+    projs = os_._load_projects()
+    assert projs["github:vincentwei1021/anything2explainer"]["mention_count"] == 1
+
+    plain_restricted = arts[normal_link]
+    assert plain_restricted["content_restricted"] is True
+    assert plain_restricted["projects"] == []
+    assert plain_restricted.get("recovered") is None
+
+    brief = os_._article_brief(mapped)
+    assert brief["content_restricted"] is True
+    assert brief["recovered"]["source"] == "web_search"
+    assert os_._article_brief(plain_restricted)["recovered"] is None
+
+
+def test_recover_missing_projects_marks_restricted_and_is_idempotent(env):
+    """对已入库的旧文章补录：标记受限、清空伪正文、建项目；重复执行不重复追加提及"""
+    filee_link = "https://mp.weixin.qq.com/s/HNSEHjINGXbudh6rIE4iMQ"
+    restricted_only = "https://mp.weixin.qq.com/s/Dk_etLRjy6YN6Q1xMYIoig"
+    os_._save_articles([
+        {
+            "id": "old1", "account": "开源AI项目落地", "title": "263 种格式转换器",
+            "link": filee_link, "digest": "", "publish_time": 1700000000,
+            "publish_date": "2026-11-13", "content_excerpt": "： ， ， ， 视频 小程序 赞",
+            "content_source": "network", "content_restricted": False, "projects": [],
+            "tags": ["开源项目"],
+        },
+        {
+            "id": "old2", "account": "开源AI项目落地", "title": "5 个开源 Skill",
+            "link": restricted_only, "digest": "", "publish_time": 1700000100,
+            "publish_date": "2026-11-03", "content_excerpt": "",
+            "content_source": "network", "projects": [], "tags": [],
+        },
+        {
+            "id": "old3", "account": "开源星探", "title": "已有项目的文章",
+            "link": "https://mp.weixin.qq.com/s/not-in-map-000000", "digest": "x",
+            "publish_time": 1700000200, "publish_date": "2026-11-01",
+            "content_excerpt": "已有正文", "projects": ["github:existing/repo"], "tags": ["开源项目"],
+        },
+    ])
+    os_._save_projects({})
+
+    stats = os_.recover_missing_projects()
+    assert stats["articles"] == 2
+    assert stats["recovered_articles"] == 1
+    assert stats["new_projects"] == 1
+
+    arts = {a["id"]: a for a in os_._load_articles()}
+    a1 = arts["old1"]
+    assert a1["content_restricted"] is True
+    assert a1["content_source"] == "restricted"
+    assert a1["content_excerpt"] == ""
+    assert a1["projects"] == ["github:knifelemon/filee"]
+    assert a1["recovered"]["repos"] == ["github:knifelemon/filee"]
+    a2 = arts["old2"]
+    assert a2["content_restricted"] is True
+    assert a2["projects"] == []
+    assert a2.get("recovered") is None
+    assert arts["old3"]["projects"] == ["github:existing/repo"]
+
+    projs = os_._load_projects()
+    assert list(projs.keys()) == ["github:knifelemon/filee"]
+    assert projs["github:knifelemon/filee"]["mention_count"] == 1
+
+    # 幂等：再次执行不新增项目、不重复提及
+    stats2 = os_.recover_missing_projects()
+    assert stats2["new_projects"] == 0
+    assert stats2["articles"] == 0
+    assert os_._load_projects()["github:knifelemon/filee"]["mention_count"] == 1
