@@ -20,6 +20,9 @@ const OpenSourcePage = {
         settings: null,
         runs: null,
         feedDate: '',
+        feedStart: '',
+        feedEnd: '',
+        rangePreset: 'today',
         feed: null,
         feedFilters: { source: '', tag: '', article_type: '', q: '', unread: false },
         feedPage: 1,
@@ -62,6 +65,38 @@ const OpenSourcePage = {
     fmtTime(v) {
         if (!v) return '-';
         return String(v).replace('T', ' ').slice(5, 16);
+    },
+
+    pad2(n) {
+        return String(n).padStart(2, '0');
+    },
+
+    toLocalInput(d) {
+        return `${d.getFullYear()}-${this.pad2(d.getMonth() + 1)}-${this.pad2(d.getDate())}T${this.pad2(d.getHours())}:${this.pad2(d.getMinutes())}`;
+    },
+
+    // 文章发布时间（本地时区 MM-DD HH:MM）
+    fmtArticleTime(a) {
+        const ts = Number(a && a.publish_time) || 0;
+        if (ts > 0) {
+            const d = new Date(ts * 1000);
+            return `${this.pad2(d.getMonth() + 1)}-${this.pad2(d.getDate())} ${this.pad2(d.getHours())}:${this.pad2(d.getMinutes())}`;
+        }
+        return (a && a.publish_date) || '';
+    },
+
+    // 当前筛选时间段的展示文案
+    rangeLabel() {
+        const s = (this.state.feedStart || '').replace('T', ' ');
+        const e = (this.state.feedEnd || '').replace('T', ' ');
+        if (!s && !e) return '';
+        if (s && e) {
+            if (s.slice(0, 10) === e.slice(0, 10)) {
+                return `${s.slice(0, 10)} ${s.slice(11, 16) || '00:00'} ~ ${e.slice(11, 16) || '23:59'}`;
+            }
+            return `${s} ~ ${e}`;
+        }
+        return s ? `${s} 起` : `截至 ${e}`;
     },
 
     riskLabel(r) {
@@ -139,9 +174,9 @@ const OpenSourcePage = {
             if (Array.isArray(tagRes.pipeline_stages) && tagRes.pipeline_stages.length) this.state.pipelineStages = tagRes.pipeline_stages;
             this.state.sources = ov.sources || [];
             this.renderHeader();
-            const dates = ov.dates || [];
             const today = ov.today || '';
-            this.state.feedDate = dates.includes(today) ? today : (dates[0] || today);
+            this.state.feedDate = today;
+            this.setFeedRangePreset('today', false);
             await this.loadTab('feed', false);
         } catch (err) {
             const view = document.getElementById('os-view');
@@ -316,13 +351,14 @@ const OpenSourcePage = {
         const tags = (a.tags || []).map(t => `<span class="os-tag">${this.esc(t)}</span>`).join('');
         const projs = (a.projects_info || []).map(p => this.projectChip(p)).join('');
         const missing = a.content_missing ? '<span class="os-badge os-badge-warn">未取到正文</span>' : '';
+        const reused = a.content_source === 'local_download' ? '<span class="os-badge os-badge-ok" title="正文复用文章下载中已保存的本地全文，未重复请求微信">复用已下载</span>' : '';
         return `<article class="card os-article${a.read ? ' is-read' : ''}">
             <div class="os-article-top">
                 <div class="os-article-meta">
                     <span class="os-account">${this.esc(a.account)}</span>
                     <span class="os-article-type">${this.esc(a.article_type || '')}</span>
-                    ${missing}
-                    <span class="os-time">${this.esc(a.publish_date || '')}</span>
+                    ${missing}${reused}
+                    <span class="os-time" title="${this.esc(a.publish_date || '')}">${this.esc(this.fmtArticleTime(a))}</span>
                 </div>
                 <div class="os-article-actions">
                     <button class="os-link-btn" onclick="OpenSourcePage.toggleRead('${a.id}', ${a.read ? 'false' : 'true'})">${a.read ? '标为未读' : '标为已读'}</button>
@@ -351,11 +387,18 @@ const OpenSourcePage = {
 
         const toolbar = `
             <div class="card os-toolbar">
-                <div class="os-date-nav">
-                    <button class="btn btn-secondary btn-sm" title="前一天" onclick="OpenSourcePage.shiftFeedDate(-1)">‹</button>
-                    <input type="date" class="form-input os-date-input" id="os-feed-date" value="${this.esc(this.state.feedDate)}" onchange="OpenSourcePage.applyFeedFilters()">
-                    <button class="btn btn-secondary btn-sm" title="后一天" onclick="OpenSourcePage.shiftFeedDate(1)">›</button>
-                    <button class="btn btn-secondary btn-sm" onclick="OpenSourcePage.setToday()">今天</button>
+                <div class="os-range-bar">
+                    <div class="os-range-presets">
+                        ${[['today', '今天'], ['yesterday', '昨天'], ['24h', '近24小时'], ['3d', '近3天'], ['7d', '近7天']].map(p =>
+                            `<button class="os-range-btn${this.state.rangePreset === p[0] ? ' is-active' : ''}" onclick="OpenSourcePage.setFeedRangePreset('${p[0]}')">${p[1]}</button>`
+                        ).join('')}
+                    </div>
+                    <div class="os-range-inputs">
+                        <input type="datetime-local" class="form-input os-range-input" id="os-feed-start" value="${this.esc(this.state.feedStart)}" onchange="OpenSourcePage.onFeedRangeInput()">
+                        <span class="os-range-sep">至</span>
+                        <input type="datetime-local" class="form-input os-range-input" id="os-feed-end" value="${this.esc(this.state.feedEnd)}" onchange="OpenSourcePage.onFeedRangeInput()">
+                        <button class="btn btn-secondary btn-sm" onclick="OpenSourcePage.applyFeedFilters()">查询</button>
+                    </div>
                 </div>
                 <div class="os-toolbar-filters">
                     <select class="form-select os-filter" id="os-feed-source" onchange="OpenSourcePage.applyFeedFilters()">${srcOpts}</select>
@@ -385,15 +428,15 @@ const OpenSourcePage = {
             </div>`;
         } else if (!feed.items || !feed.items.length) {
             body = `<div class="os-empty">
-                <div class="os-empty-title">${this.esc(this.state.feedDate)} 暂无更新</div>
-                <p>可以让追踪源回填历史文章，或切换到有更新的日期；首次使用请点击右上角「立即抓取」。</p>
+                <div class="os-empty-title">${this.esc(this.rangeLabel())} 暂无更新</div>
+                <p>可以让追踪源回填历史文章，或在上方切换到更早 / 更宽的时间段；首次使用请点击右上角「立即抓取」。</p>
                 <div class="os-empty-actions">
                     <button class="btn btn-primary btn-sm" onclick="OpenSourcePage.runAll()">立即抓取</button>
                     ${(ov.dates || []).length ? `<button class="btn btn-secondary btn-sm" onclick="OpenSourcePage.jumpToLatestDate()">查看最近有更新的日期（${this.esc(ov.dates[0])}）</button>` : ''}
                 </div>
             </div>`;
         } else {
-            body = `<div class="os-feed-meta">${this.esc(this.state.feedDate)} 共 ${feed.total} 篇文章</div>
+            body = `<div class="os-feed-meta">${this.esc(this.rangeLabel())} 共 ${feed.total} 篇文章</div>
                 <div class="os-feed-list">${feed.items.map(a => this.articleCard(a)).join('')}</div>
                 ${feed.has_more ? `<div class="os-loadmore"><button class="btn btn-secondary" onclick="OpenSourcePage.loadMoreFeed()">加载更多</button></div>` : ''}`;
         }
@@ -406,9 +449,11 @@ const OpenSourcePage = {
             const view = document.getElementById('os-view');
             if (view) view.innerHTML = this.loadingHtml('加载文章中…');
         }
+        if (!this.state.feedStart && !this.state.feedEnd) this.setFeedRangePreset('today', false);
         const f = this.state.feedFilters;
         const params = {
-            date: this.state.feedDate, page: this.state.feedPage, page_size: this.state.feedPageSize,
+            start: this.state.feedStart, end: this.state.feedEnd,
+            page: this.state.feedPage, page_size: this.state.feedPageSize,
             source: f.source, tag: f.tag, article_type: f.article_type, q: f.q, unread: f.unread,
         };
         try {
@@ -427,11 +472,66 @@ const OpenSourcePage = {
         }
     },
 
+    setFeedRangePreset(preset, apply = true) {
+        const now = new Date();
+        const startOfDay = (d) => new Date(d.getFullYear(), d.getMonth(), d.getDate(), 0, 0, 0, 0);
+        const endOfDay = (d) => new Date(d.getFullYear(), d.getMonth(), d.getDate(), 23, 59, 0, 0);
+        let start, end;
+        if (preset === 'yesterday') {
+            const y = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1);
+            start = startOfDay(y);
+            end = endOfDay(y);
+        } else if (preset === '24h') {
+            end = new Date(now.getFullYear(), now.getMonth(), now.getDate(), now.getHours(), now.getMinutes(), 0, 0);
+            start = new Date(end.getTime() - 24 * 3600 * 1000);
+        } else if (preset === '3d') {
+            start = startOfDay(new Date(now.getFullYear(), now.getMonth(), now.getDate() - 2));
+            end = endOfDay(now);
+        } else if (preset === '7d') {
+            start = startOfDay(new Date(now.getFullYear(), now.getMonth(), now.getDate() - 6));
+            end = endOfDay(now);
+        } else {
+            preset = 'today';
+            start = startOfDay(now);
+            end = endOfDay(now);
+        }
+        this.state.feedStart = this.toLocalInput(start);
+        this.state.feedEnd = this.toLocalInput(end);
+        this.state.rangePreset = preset;
+        if (apply) this.loadFeed(false);
+    },
+
+    onFeedRangeInput() {
+        const sEl = document.getElementById('os-feed-start');
+        const eEl = document.getElementById('os-feed-end');
+        if (sEl) this.state.feedStart = sEl.value || '';
+        if (eEl) this.state.feedEnd = eEl.value || '';
+        this.state.rangePreset = '';
+        if (!this.validateFeedRange()) return;
+        this.loadFeed(false);
+    },
+
+    validateFeedRange() {
+        const s = this.state.feedStart || '';
+        const e = this.state.feedEnd || '';
+        if (s && e && s > e) {
+            Toast.warning('开始时间不能晚于结束时间');
+            return false;
+        }
+        return true;
+    },
+
     applyFeedFilters() {
         const getVal = (id) => { const el = document.getElementById(id); return el ? el.value : ''; };
         const unreadEl = document.getElementById('os-feed-unread');
-        const dateVal = getVal('os-feed-date');
-        if (dateVal) this.state.feedDate = dateVal;
+        const startVal = getVal('os-feed-start');
+        const endVal = getVal('os-feed-end');
+        if (startVal !== this.state.feedStart || endVal !== this.state.feedEnd) {
+            this.state.feedStart = startVal;
+            this.state.feedEnd = endVal;
+            this.state.rangePreset = '';
+        }
+        if (!this.validateFeedRange()) return;
         this.state.feedFilters = {
             source: getVal('os-feed-source'),
             tag: getVal('os-feed-tag'),
@@ -442,29 +542,13 @@ const OpenSourcePage = {
         this.loadFeed(false);
     },
 
-    shiftFeedDate(delta) {
-        const base = this.state.feedDate || (this.state.overview && this.state.overview.today) || '';
-        const d = new Date(base + 'T00:00:00');
-        if (isNaN(d.getTime())) return;
-        d.setDate(d.getDate() + delta);
-        const y = d.getFullYear();
-        const m = String(d.getMonth() + 1).padStart(2, '0');
-        const day = String(d.getDate()).padStart(2, '0');
-        this.state.feedDate = `${y}-${m}-${day}`;
-        const input = document.getElementById('os-feed-date');
-        if (input) input.value = this.state.feedDate;
-        this.loadFeed(false);
-    },
-
-    setToday() {
-        this.state.feedDate = (this.state.overview && this.state.overview.today) || this.state.feedDate;
-        this.loadFeed(false);
-    },
-
     jumpToLatestDate() {
         const dates = (this.state.overview && this.state.overview.dates) || [];
         if (!dates.length) return;
-        this.state.feedDate = dates[0];
+        const day = dates[0];
+        this.state.feedStart = `${day}T00:00`;
+        this.state.feedEnd = `${day}T23:59`;
+        this.state.rangePreset = '';
         this.loadFeed(false);
     },
 
@@ -489,7 +573,8 @@ const OpenSourcePage = {
     exportArticles(format) {
         const f = this.state.feedFilters;
         window.location.href = API.openSource.exportUrl('articles', format, {
-            date: this.state.feedDate, source: f.source, tag: f.tag, article_type: f.article_type, q: f.q, unread: f.unread,
+            start: this.state.feedStart, end: this.state.feedEnd,
+            source: f.source, tag: f.tag, article_type: f.article_type, q: f.q, unread: f.unread,
         });
     },
 
@@ -977,11 +1062,16 @@ const OpenSourcePage = {
         const runRows = runs.length ? runs.map(r => {
             const cls = r.status === 'ok' ? 'os-badge-ok' : (r.status === 'partial' || r.status === 'interrupted' ? 'os-badge-warn' : (r.status === 'running' ? 'os-badge-info' : 'os-badge-err'));
             const statusLabel = { ok: '成功', partial: '部分失败', failed: '失败', running: '运行中', interrupted: '已中断' }[r.status] || r.status || '-';
-            const srcInfo = (r.sources || []).map(x => `${x.nickname || x.fakeid}：+${x.new_articles || 0} 篇${x.error ? '（' + this.esc(x.error) + '）' : ''}`).join('；');
+            const srcInfo = (r.sources || []).map(x => {
+                const flags = (x.list_from_cache ? '·复用列表缓存' : '') + (x.reused_downloads ? `·复用已下载${x.reused_downloads}篇` : '');
+                return `${x.nickname || x.fakeid}：+${x.new_articles || 0} 篇${flags}${x.error ? '（' + this.esc(x.error) + '）' : ''}`;
+            }).join('；');
+            const reuseInfo = (r.reused_list || r.reused_downloads)
+                ? ` · 复用列表缓存 ${r.reused_list || 0} 篇 / 复用已下载全文 ${r.reused_downloads || 0} 篇` : '';
             const errs = (r.errors || []).slice(0, 2).map(e => `<div class="os-run-err">${this.esc(e)}</div>`).join('');
             return `<div class="os-run-row">
                 <div class="os-run-head"><span class="os-badge ${cls}">${statusLabel}</span><span class="os-run-time">${this.esc(this.fmtTime(r.started_at))}</span><span class="os-hint">${this.esc(r.trigger || '')}</span></div>
-                <div class="os-run-stats">新增 ${r.new_articles || 0} 篇 / ${r.new_projects || 0} 项目 · 补全元数据 ${r.enriched || 0}${r.enrich_failed ? ' · 失败 ' + r.enrich_failed : ''}</div>
+                <div class="os-run-stats">新增 ${r.new_articles || 0} 篇 / ${r.new_projects || 0} 项目 · 补全元数据 ${r.enriched || 0}${r.enrich_failed ? ' · 失败 ' + r.enrich_failed : ''}${reuseInfo}</div>
                 ${srcInfo ? `<div class="os-run-src">${this.esc(srcInfo)}</div>` : ''}${errs}
             </div>`;
         }).join('') : '<div class="os-hint os-pad">暂无抓取记录。</div>';
@@ -1004,6 +1094,8 @@ const OpenSourcePage = {
                     ${setting('默认回溯天数', `<input class="form-input" type="number" min="0" max="365" id="os-set-backfill" value="${s.default_backfill_days === undefined ? 7 : s.default_backfill_days}">`, '新追踪源默认回溯天数，0 表示不限')}
                     ${setting('单次补全元数据上限', `<input class="form-input" type="number" min="1" max="100" id="os-set-enrich" value="${Number(s.enrich_per_run) || 12}">`)}
                     ${setting('文章保留天数', `<input class="form-input" type="number" min="1" max="3650" id="os-set-retention" value="${Number(s.retention_days) || 90}">`)}
+                    ${setting('复用文章下载缓存', `<label class="os-check"><input type="checkbox" id="os-set-reuse-cache"${s.reuse_article_cache === undefined || s.reuse_article_cache ? ' checked' : ''}> 优先复用「文章下载」已抓取的列表与已下载全文</label>`, '已下载过全文的文章不再请求微信；列表缓存新鲜时跳过上游翻页')}
+                    ${setting('列表缓存有效期（分钟）', `<input class="form-input" type="number" min="0" max="1440" id="os-set-cache-fresh" value="${s.cache_fresh_minutes === undefined ? 30 : s.cache_fresh_minutes}">`, '0 表示仍复用缓存条目但总会检查上游；「文章下载」刷新列表后的有效期内直接跳过上游翻页')}
                     ${setting('GitHub 元数据补全', `<label class="os-check"><input type="checkbox" id="os-set-ghenrich"${s.github_enrich_enabled ? ' checked' : ''}> 补全 Stars / README / License / Release</label>`)}
                     ${setting('GitHub Token（可选）', `<input class="form-input" type="password" id="os-set-ghtoken" placeholder="${s.github_token_set ? '已保存，留空保持不变' : 'ghp_...（强烈建议配置，5000 次/小时）'}" autocomplete="off"><label class="os-check os-check-sm"><input type="checkbox" id="os-set-ghtoken-clear"> 清除已保存 Token</label>`, this.esc(tokenHint))}
                     ${setting('Star 历史采样页数', `<input class="form-input" type="number" min="1" max="10" id="os-set-star-pages" value="${Number(s.star_history_pages) || 3}">`, '每个仓库最多采样 N 页 stargazers（每页 100 人），近似还原历史曲线')}
@@ -1158,6 +1250,8 @@ const OpenSourcePage = {
             default_backfill_days: num('os-set-backfill', 7),
             enrich_per_run: num('os-set-enrich', 12),
             retention_days: num('os-set-retention', 90),
+            reuse_article_cache: checked('os-set-reuse-cache'),
+            cache_fresh_minutes: num('os-set-cache-fresh', 30),
             github_enrich_enabled: checked('os-set-ghenrich'),
             star_history_pages: num('os-set-star-pages', 3),
             obsidian_export_dir: val('os-set-obsidian').trim(),

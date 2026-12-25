@@ -1,3 +1,4 @@
+import datetime as dt
 import json
 import time
 from pathlib import Path
@@ -12,6 +13,10 @@ from backend import articles as articles_mod
 @pytest.fixture
 def env(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "DATA_DIR", tmp_path)
+    # 隔离 #articles 的数据库缓存 / 本地下载记录，避免测试读到真实 data 目录
+    monkeypatch.setattr(os_, "_load_article_cache_snapshot",
+                        lambda fakeid: {"articles": [], "fresh": False, "updated_at": ""})
+    monkeypatch.setattr(os_, "_load_download_index", lambda: {"by_link": {}, "by_title": {}})
     os_.save_os_settings({"github_enrich_enabled": False, "interval_minutes": 60})
     yield tmp_path
 
@@ -656,3 +661,191 @@ def test_viewer_readonly_prefix():
     assert admin_auth._viewer_allowed("/api/open-source/projects", "HEAD") is True
     assert admin_auth._viewer_allowed("/api/open-source/sources", "POST") is False
     assert admin_auth._viewer_allowed("/api/open-source/run", "POST") is False
+
+
+# ── 时间段筛选 ──────────────────────────────────────────────
+
+def _time_article(aid, title, when, link):
+    return {
+        "id": aid, "fakeid": "F_RANGE", "account": "开源星探", "title": title,
+        "digest": "", "link": link, "publish_time": int(when.timestamp()),
+        "publish_date": when.strftime("%Y-%m-%d"), "tags": [], "projects": [],
+        "article_type": "行业动态", "read": False, "content_missing": False,
+    }
+
+
+def test_filter_articles_with_time_range(env, client):
+    arts = [
+        _time_article("t0", "昨夜文章", dt.datetime(2026, 12, 24, 23, 30), "https://mp.weixin.qq.com/s/prevnight12345678901"),
+        _time_article("t1", "早间文章", dt.datetime(2026, 12, 25, 8, 30), "https://mp.weixin.qq.com/s/morning123456789012"),
+        _time_article("t2", "上午文章", dt.datetime(2026, 12, 25, 10, 15), "https://mp.weixin.qq.com/s/forenoon12345678901"),
+        _time_article("t3", "午后文章", dt.datetime(2026, 12, 25, 14, 0), "https://mp.weixin.qq.com/s/afternoon1234567890"),
+    ]
+    os_._save_articles(arts)
+
+    # 分钟精度：结束时间补齐到该分钟最后一秒，10:15 命中
+    got = os_._filter_articles({"start": "2026-12-25T09:00", "end": "2026-12-25T10:15"})
+    assert [a["id"] for a in got] == ["t2"]
+
+    # 日期精度：按整天边界
+    got = os_._filter_articles({"start": "2026-12-25", "end": "2026-12-25"})
+    assert {a["id"] for a in got} == {"t1", "t2", "t3"}
+
+    # 边界包含：14:00 整点文章命中到 14:00 结束
+    got = os_._filter_articles({"start": "2026-12-25T10:00", "end": "2026-12-25T14:00"})
+    assert {a["id"] for a in got} == {"t2", "t3"}
+
+    # 跨天范围
+    got = os_._filter_articles({"start": "2026-12-24T20:00", "end": "2026-12-25T09:00"})
+    assert {a["id"] for a in got} == {"t0", "t1"}
+
+    # /feed 接口：范围查询 + 回显
+    r = client.get("/api/open-source/feed?start=2026-12-25T09:00&end=2026-12-25T11:00")
+    assert r.status_code == 200
+    data = r.get_json()
+    assert data["total"] == 1 and data["items"][0]["id"] == "t2"
+    assert data["start"] == "2026-12-25T09:00" and data["end"] == "2026-12-25T11:00"
+    assert data["items"][0]["content_source"] == ""
+
+    # 原 date 参数仍兼容
+    r = client.get("/api/open-source/feed?date=2026-12-25")
+    assert r.get_json()["total"] == 3
+
+    # 非法格式 / 起止倒置
+    assert client.get("/api/open-source/feed?start=not-a-date").status_code == 400
+    assert client.get("/api/open-source/feed?end=2026-13-40").status_code == 400
+    r = client.get("/api/open-source/feed?start=2026-12-25T10:00&end=2026-12-25T09:00")
+    assert r.status_code == 400
+
+    # 导出遵循同一时间范围
+    r = client.get("/api/open-source/export?type=articles&format=csv&start=2026-12-25T09:00&end=2026-12-25T11:00")
+    text = r.get_data(as_text=True)
+    assert "上午文章" in text and "早间文章" not in text
+
+
+# ── 复用 #articles 已抓取的文章 ──────────────────────────────
+
+def test_local_downloaded_content_prefers_content_txt(tmp_path):
+    d = tmp_path / "art"
+    d.mkdir()
+    (d / "content.txt").write_text("正文优先：推荐 github.com/Acme/Local-Tool 本地部署", encoding="utf-8")
+    (d / "whatever.md").write_text("markdown github.com/Acme/Other-Tool", encoding="utf-8")
+    link = "https://mp.weixin.qq.com/s/abcdefghijklmnopqrstuv"
+    from backend.config import normalize_wechat_url
+    index = {
+        "by_link": {normalize_wechat_url(link): {"path": str(d), "title": "t", "account": "开源星探"}},
+        "by_title": {},
+    }
+    text, path = os_._find_local_downloaded_content(index, link, "t", "开源星探")
+    assert path == str(d)
+    assert "Local-Tool" in text and "Other-Tool" not in text
+    # 未命中
+    assert os_._find_local_downloaded_content(index, "https://mp.weixin.qq.com/s/zzzzzzzzzzzzzzzzzz", "t") == ("", "")
+
+
+def test_sync_reuses_list_cache_and_local_download(env, monkeypatch, tmp_path):
+    now = int(time.time())
+    link_dl = "https://mp.weixin.qq.com/s/localdownloaded1234567890"
+    link_net = "https://mp.weixin.qq.com/s/networkfetch123456789012"
+    link_exist = "https://mp.weixin.qq.com/s/alreadyexisting123456789"
+    from backend.config import normalize_wechat_url
+
+    # 已追踪文章：不应重复处理
+    os_._save_articles([{
+        "id": "exist1", "fakeid": "FAKE_CACHE", "account": "开源星探", "title": "已存在文章",
+        "link": link_exist, "publish_time": now - 1200, "publish_date": "2026-01-01",
+        "projects": [], "tags": [], "article_type": "行业动态", "read": False,
+    }])
+
+    # 本地已下载产物目录（content.txt 保留 GitHub 链接）
+    dl_dir = tmp_path / "articles_full" / "article_dl"
+    dl_dir.mkdir(parents=True)
+    (dl_dir / "content.txt").write_text(
+        "本地已下载全文：推荐 github.com/Acme/Local-Tool，支持 Docker 本地部署与 MCP。",
+        encoding="utf-8",
+    )
+    index = {"by_link": {normalize_wechat_url(link_dl): {"path": str(dl_dir), "title": "已下载文章", "account": "开源星探"}},
+             "by_title": {}}
+    monkeypatch.setattr(os_, "_load_download_index", lambda: index)
+
+    cache_articles = [
+        {"title": "已下载文章", "link": link_dl, "digest": "", "update_time": now, "id": "rev-dl"},
+        {"title": "缓存新文章", "link": link_net, "digest": "github.com/Acme/Net-Tool 开源框架",
+         "update_time": now - 600, "id": "rev-net"},
+        {"title": "已存在文章", "link": link_exist, "update_time": now - 1200, "id": "rev-exist"},
+    ]
+    monkeypatch.setattr(os_, "_load_article_cache_snapshot", lambda fakeid: {
+        "articles": cache_articles, "fresh": True, "updated_at": os_._iso_now(),
+    })
+
+    def forbid_upstream(*a, **k):
+        raise AssertionError("缓存新鲜时不应请求上游列表")
+
+    monkeypatch.setattr(articles_mod, "_fetch_articles_page", forbid_upstream)
+
+    detail_calls = []
+
+    def fake_content(url, review_id=""):
+        detail_calls.append((url, review_id))
+        return '<div id="js_content"><p>缓存新文章正文 github.com/Acme/Net-Tool 开源框架</p></div>'
+
+    monkeypatch.setattr(articles_mod, "fetch_article_detail_content", fake_content)
+    monkeypatch.setattr(os_, "_sleep", lambda s: None)
+    os_._save_sources([{"fakeid": "FAKE_CACHE", "nickname": "开源星探", "enabled": True, "backfill_days": 7}])
+
+    res = os_.tracker.run_sync(trigger="test")
+    assert res["started"] is True
+    run = res["run"]
+    assert run["new_articles"] == 2 and run["new_projects"] == 2
+    assert run["reused_list"] == 2
+    assert run["reused_downloads"] == 1
+    assert run["sources"][0]["list_from_cache"] is True
+    assert detail_calls == [(normalize_wechat_url(link_net), "rev-net")]
+
+    arts = {a["link"]: a for a in os_._load_articles()}
+    a_dl = arts[normalize_wechat_url(link_dl)]
+    assert a_dl["content_source"] == "local_download"
+    assert "github:acme/local-tool" in a_dl["projects"]
+    assert a_dl["content_missing"] is False
+    a_net = arts[normalize_wechat_url(link_net)]
+    assert a_net["content_source"] == "network"
+    assert "github:acme/net-tool" in a_net["projects"]
+    assert "github:acme/net-tool" in os_._load_projects()
+    # 缓存中已存在的文章未被重复入库
+    assert normalize_wechat_url(link_exist) in arts
+
+
+def test_sync_stale_cache_still_falls_back_to_upstream(env, monkeypatch):
+    now = int(time.time())
+    link_cache = "https://mp.weixin.qq.com/s/cacheitem1234567890123456"
+    link_up = "https://mp.weixin.qq.com/s/upstreamitem1234567890123"
+    from backend.config import normalize_wechat_url
+
+    monkeypatch.setattr(os_, "_load_article_cache_snapshot", lambda fakeid: {
+        "articles": [{"title": "缓存里的新文章", "link": link_cache, "update_time": now - 3600, "id": "rev-cache"}],
+        "fresh": False, "updated_at": "2026-01-01T00:00:00",
+    })
+    upstream_calls = []
+
+    def fake_fetch(fakeid, begin=0, count=10, **kwargs):
+        upstream_calls.append(begin)
+        if begin > 0:
+            return ([], 0, False)
+        return ([{
+            "title": "上游新文章", "link": link_up, "digest": "github.com/acme/up-tool 工具",
+            "update_time": now, "id": "rev-up",
+        }], 1, False)
+
+    monkeypatch.setattr(articles_mod, "_fetch_articles_page", fake_fetch)
+    monkeypatch.setattr(articles_mod, "fetch_article_detail_content", lambda url, review_id="": (
+        '<div id="js_content"><p>正文 github.com/acme/up-tool 与 github.com/acme/cache-tool</p></div>'
+    ))
+    monkeypatch.setattr(os_, "_sleep", lambda s: None)
+    os_._save_sources([{"fakeid": "FAKE_STALE", "nickname": "开源星探", "enabled": True, "backfill_days": 7}])
+
+    res = os_.tracker.run_sync(trigger="test")
+    assert res["run"]["new_articles"] == 2
+    assert res["run"]["reused_list"] == 1
+    assert res["run"]["sources"][0]["list_from_cache"] is False
+    assert upstream_calls == [0]  # 缓存过期仍会翻上游
+    assert len(os_._load_articles()) == 2

@@ -64,6 +64,9 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "enrich_per_run": 12,
     "retention_days": 90,
     "max_articles": 2000,
+    # 优先复用「文章下载」（#articles）已抓取的列表缓存 / 已下载全文，避免重复请求上游
+    "reuse_article_cache": True,
+    "cache_fresh_minutes": 30,
     "github_token": "",
     "github_enrich_enabled": True,
     "star_history_pages": 3,
@@ -1822,6 +1825,145 @@ def resolve_source(nickname: str = "", fakeid: str = "") -> dict:
 
 
 # ─────────────────────────────────────────────────────────────
+# 复用「文章下载」（#articles）已抓取的文章
+# ─────────────────────────────────────────────────────────────
+
+def _load_article_cache_snapshot(fakeid: str) -> dict:
+    """读取「文章下载」页写入 article_list_cache 的列表快照。
+
+    返回 {"articles": [...], "fresh": bool, "updated_at": str}；
+    fresh 表示缓存在 cache_fresh_minutes 内刷新过，可直接跳过上游翻页。
+    """
+    result: dict[str, Any] = {"articles": [], "fresh": False, "updated_at": ""}
+    if not fakeid:
+        return result
+    try:
+        from backend.db import get_article_list_cache
+        cache = get_article_list_cache(fakeid, "")
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("open_source read article_list_cache failed: %s", exc)
+        return result
+    if not isinstance(cache, dict):
+        return result
+    arts = cache.get("articles")
+    result["articles"] = [a for a in (arts or []) if isinstance(a, dict)]
+    updated_at = str(cache.get("updated_at") or "")
+    result["updated_at"] = updated_at
+    fresh_minutes = max(0, _safe_int(get_os_settings().get("cache_fresh_minutes"), 30))
+    if fresh_minutes > 0 and updated_at:
+        try:
+            raw = updated_at.strip().replace("Z", "+00:00")
+            upd = dt.datetime.fromisoformat(raw)
+            if upd.tzinfo is not None:
+                upd = upd.astimezone().replace(tzinfo=None)
+            age = (_now_dt() - upd).total_seconds()
+            result["fresh"] = -120 <= age <= fresh_minutes * 60
+        except Exception:  # noqa: BLE001
+            result["fresh"] = False
+    return result
+
+
+def _load_download_index() -> dict:
+    """索引下载历史（数据库 + JSON 回落）中的成功下载记录：链接 / 标题 → 本地路径。"""
+    by_link: dict[str, dict] = {}
+    by_title: dict[tuple[str, str], dict] = {}
+
+    def _put(link: str, path: str, title: str = "", account: str = "") -> None:
+        if not path:
+            return
+        rec = {"path": str(path), "title": title or "", "account": account or ""}
+        norm = normalize_wechat_url(link or "")
+        if norm:
+            by_link[norm] = rec
+        key = ((title or "").strip().lower(), (account or "").strip().lower())
+        if key[0]:
+            by_title[key] = rec
+
+    try:
+        from backend.db import get_connection
+        conn, _driver = get_connection()
+        try:
+            cur = conn.cursor()
+            cur.execute(
+                "SELECT link, title, account, path FROM download_history "
+                "WHERE success = 1 AND path IS NOT NULL AND path <> '' ORDER BY id ASC"
+            )
+            rows = cur.fetchall()
+        finally:
+            conn.close()
+        for row in rows:
+            try:
+                _put(row["link"], row["path"], row["title"] or "", row["account"] or "")
+            except Exception:  # noqa: BLE001
+                continue
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("open_source read download_history db failed: %s", exc)
+
+    try:
+        hist_file = Path(config.DATA_DIR) / "download_history.json"
+        hist = load_json(hist_file, [])
+        if isinstance(hist, list):
+            for h in hist:
+                if isinstance(h, dict) and h.get("success") and h.get("path"):
+                    _put(h.get("link") or "", h.get("path"), h.get("title") or "", h.get("account") or "")
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("open_source read download_history json failed: %s", exc)
+
+    return {"by_link": by_link, "by_title": by_title}
+
+
+def _read_local_article_file(path_str: str, max_chars: int = 200000) -> str:
+    """读取已下载文章产物目录中的正文（优先 content.txt，其次 .md / .html）。"""
+    p = Path(str(path_str or ""))
+    try:
+        if p.is_file():
+            candidates = [p]
+        elif p.is_dir():
+            candidates = []
+            txt = p / "content.txt"
+            if txt.is_file():
+                candidates.append(txt)
+            candidates.extend(sorted(p.glob("*.md")))
+            candidates.extend(sorted(p.glob("*_raw.html")))
+            candidates.extend(sorted(p.glob("*.html")))
+        else:
+            return ""
+        seen: set[str] = set()
+        for f in candidates:
+            key = str(f)
+            if key in seen or not f.is_file():
+                continue
+            seen.add(key)
+            try:
+                if f.stat().st_size > 8 * 1024 * 1024:
+                    continue
+                text = f.read_text(encoding="utf-8", errors="ignore").strip()
+            except Exception:  # noqa: BLE001
+                continue
+            if len(text) >= 20:
+                return text[:max_chars]
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("open_source read local article failed: %s", exc)
+    return ""
+
+
+def _find_local_downloaded_content(index: dict, link: str, title: str = "", account: str = "") -> tuple[str, str]:
+    """按规范化链接（或标题+公众号）查找本地已下载全文，返回 (正文, 路径)。"""
+    if not index:
+        return "", ""
+    norm = normalize_wechat_url(link or "")
+    rec = (index.get("by_link") or {}).get(norm) if norm else None
+    if not rec:
+        key = ((title or "").strip().lower(), (account or "").strip().lower())
+        rec = (index.get("by_title") or {}).get(key) if key[0] else None
+    if not rec:
+        return "", ""
+    path_str = rec.get("path") or ""
+    content = _read_local_article_file(path_str)
+    return (content, path_str) if content else ("", "")
+
+
+# ─────────────────────────────────────────────────────────────
 # 抓取调度器
 # ─────────────────────────────────────────────────────────────
 
@@ -1895,6 +2037,8 @@ class OpenSourceTracker:
                 "finished_at": "",
                 "new_articles": 0,
                 "new_projects": 0,
+                "reused_list": 0,
+                "reused_downloads": 0,
                 "enriched": 0,
                 "enrich_failed": 0,
                 "sources": [],
@@ -1919,14 +2063,21 @@ class OpenSourceTracker:
                 src_result = {
                     "fakeid": src.get("fakeid", ""),
                     "nickname": src.get("nickname", ""),
-                    "new_articles": 0, "new_projects": 0, "error": "",
+                    "new_articles": 0, "new_projects": 0,
+                    "reused_list": 0, "reused_downloads": 0, "list_from_cache": False,
+                    "error": "",
                 }
                 try:
-                    n_articles, n_projects = self._sync_source(src)
+                    n_articles, n_projects, sync_stats = self._sync_source(src)
                     src_result["new_articles"] = n_articles
                     src_result["new_projects"] = n_projects
+                    src_result["reused_list"] = sync_stats.get("reused_list", 0)
+                    src_result["reused_downloads"] = sync_stats.get("reused_downloads", 0)
+                    src_result["list_from_cache"] = bool(sync_stats.get("list_from_cache"))
                     run["new_articles"] += n_articles
                     run["new_projects"] += n_projects
+                    run["reused_list"] += sync_stats.get("reused_list", 0)
+                    run["reused_downloads"] += sync_stats.get("reused_downloads", 0)
                 except Exception as exc:  # noqa: BLE001
                     msg = str(exc)[:300]
                     src_result["error"] = msg
@@ -1980,7 +2131,7 @@ class OpenSourceTracker:
             self._run_lock.release()
 
     # ── 单源抓取 ──
-    def _sync_source(self, src: dict) -> tuple[int, int]:
+    def _sync_source(self, src: dict) -> tuple[int, int, dict]:
         from backend.articles import _fetch_articles_page, fetch_article_detail_content
 
         settings = get_os_settings()
@@ -2001,6 +2152,7 @@ class OpenSourceTracker:
         backfill_days = src.get("backfill_days")
         backfill_days = _safe_int(backfill_days if backfill_days is not None else settings.get("default_backfill_days", 7), 7)
         cutoff_ts = 0 if backfill_days <= 0 else now_ts - backfill_days * 86400
+        reuse_enabled = bool(settings.get("reuse_article_cache", True))
 
         with _STORE_LOCK:
             articles = _load_articles()
@@ -2009,110 +2161,184 @@ class OpenSourceTracker:
 
         new_articles = 0
         new_projects = 0
-        begin = 0
-        pages = 0
         latest_publish = 0
+        stats: dict[str, Any] = {
+            "reused_list": 0,          # 复用 #articles 列表缓存新增的文章数
+            "reused_downloads": 0,     # 复用本地已下载全文的文章数（免网络抓正文）
+            "list_from_cache": False,  # 本次是否直接用缓存列表跳过上游翻页
+            "cache_updated_at": "",
+        }
+        download_index = _load_download_index() if reuse_enabled else {}
 
-        while pages < max_pages:
-            res = _fetch_articles_page(
-                fakeid, begin=begin, count=count, account_name=nickname,
-                allow_cover_fallback=False, wait_on_rate_limit=True,
-            )
-            page_articles = list(res[0] or []) if res else []
-            if not page_articles:
-                break
-            can_continue = bool(res[2]) if len(res) > 2 else False
-            dup_count = 0
-            last_is_dup = False
+        def _ingest(art: dict) -> str:
+            """处理一条列表文章，返回 added / dup / old / skip"""
+            nonlocal new_articles, new_projects, latest_publish
+            link = (art.get("link") or "").strip()
+            norm = normalize_wechat_url(link) if link else ""
+            if not norm:
+                return "skip"
+            if norm in by_link:
+                return "dup"
+            pub_ts = _safe_int(art.get("update_time") or art.get("create_time") or art.get("publish_time")) or int(now_ts)
+            if cutoff_ts and pub_ts < cutoff_ts:
+                return "old"
 
-            for art in page_articles:
-                link = (art.get("link") or "").strip()
-                norm = normalize_wechat_url(link) if link else ""
-                if not norm:
-                    continue
-                if norm in by_link:
-                    dup_count += 1
-                    last_is_dup = True
-                    continue
-                last_is_dup = False
-                pub_ts = _safe_int(art.get("update_time") or art.get("create_time") or art.get("publish_time")) or int(now_ts)
-                if cutoff_ts and pub_ts < cutoff_ts:
-                    dup_count += 1
-                    last_is_dup = True
-                    continue
+            title = _clean_ws(art.get("title") or "") or "（无标题）"
+            digest = _clean_ws(art.get("digest") or "")
+            content_html = ""
+            content_source = ""
+            content_missing = False
 
-                title = _clean_ws(art.get("title") or "") or "（无标题）"
-                digest = _clean_ws(art.get("digest") or "")
-                content_html = ""
-                content_missing = False
+            # 1) 优先复用「文章下载」保存在本地的全文，不再请求微信
+            if reuse_enabled:
+                local_text, _local_path = _find_local_downloaded_content(download_index, norm, title, nickname)
+                if local_text:
+                    content_html = local_text
+                    content_source = "local_download"
+                    stats["reused_downloads"] += 1
+
+            # 2) 本地没有时才走网络抓正文
+            if not content_html:
                 try:
                     content_html = fetch_article_detail_content(norm, review_id=art.get("id") or "") or ""
+                    content_source = "network" if content_html else "digest"
                 except Exception as exc:  # noqa: BLE001
                     content_missing = True
+                    content_source = "missing"
                     content_html = ""
                     logger.info("open_source content fetch failed: %s (%s)", norm, exc)
-                plain = _strip_html(content_html) if content_html else ""
-                if content_html and len(plain) < 40 and digest:
-                    plain = digest
 
-                repos = extract_repos_from_html(content_html or (title + "\n" + digest), title=title, digest=digest)
-                ctx_all = " ".join(r.get("context", "") for r in repos)
-                tags = classify_tags(
-                    title=title, digest=digest, text=plain, context=ctx_all,
-                    fallback="开源项目" if repos else "",
+            plain = _strip_html(content_html) if content_html else ""
+            if content_html and len(plain) < 40 and digest:
+                plain = digest
+
+            repos = extract_repos_from_html(content_html or (title + "\n" + digest), title=title, digest=digest)
+            ctx_all = " ".join(r.get("context", "") for r in repos)
+            tags = classify_tags(
+                title=title, digest=digest, text=plain, context=ctx_all,
+                fallback="开源项目" if repos else "",
+            )
+            atype = classify_article_type(title, plain or digest)
+            pub_iso = _ts_to_iso(pub_ts)
+            aid = hashlib.sha1(norm.encode("utf-8", "ignore")).hexdigest()[:12]
+            article = {
+                "id": aid,
+                "fakeid": fakeid,
+                "account": nickname,
+                "title": title,
+                "digest": digest[:500],
+                "link": norm,
+                "cover": art.get("cover") or "",
+                "publish_time": pub_ts,
+                "publish_date": _ts_to_date(pub_ts),
+                "fetched_at": _iso_now(),
+                "content_excerpt": plain[:4000] if plain else digest[:4000],
+                "content_missing": content_missing,
+                "content_source": content_source,
+                "projects": [r["repo_id"] for r in repos],
+                "tags": tags,
+                "article_type": atype,
+                "read": False,
+                "read_at": "",
+            }
+
+            for repo in repos:
+                rid = repo["repo_id"]
+                p = projects.get(rid)
+                if p is None:
+                    p = new_project(repo, pub_iso, nickname, aid)
+                    projects[rid] = p
+                    new_projects += 1
+                _add_mention(p, article, repo, tags, pub_iso)
+                recompute_project_score(p, now_dt)
+
+            articles.append(article)
+            with _STORE_LOCK:
+                _save_articles(articles)
+                _save_projects(projects)
+            by_link[norm] = article
+            new_articles += 1
+            latest_publish = max(latest_publish, pub_ts)
+            return "added"
+
+        # ── 1) 优先消费 #articles 的文章列表缓存（不请求上游列表） ──
+        skip_upstream = False
+        if reuse_enabled:
+            snapshot = _load_article_cache_snapshot(fakeid)
+            cache_items = [a for a in (snapshot.get("articles") or []) if isinstance(a, dict)]
+            stats["cache_updated_at"] = snapshot.get("updated_at") or ""
+            if cache_items:
+                deduped: dict[str, dict] = {}
+                for art in cache_items:
+                    norm = normalize_wechat_url(art.get("link") or "")
+                    if norm and norm not in deduped:
+                        deduped[norm] = art
+                # 缓存里已有完整列表：按发布时间倒序取回溯窗口内的条目，
+                # 已追踪的直接跳过；单次最多处理 max_pages * count 条（与上游翻页上限一致）
+                ordered = sorted(
+                    deduped.values(),
+                    key=lambda a: _safe_int(a.get("update_time") or a.get("create_time") or a.get("publish_time")),
+                    reverse=True,
                 )
-                atype = classify_article_type(title, plain or digest)
-                pub_iso = _ts_to_iso(pub_ts)
-                aid = hashlib.sha1(norm.encode("utf-8", "ignore")).hexdigest()[:12]
-                article = {
-                    "id": aid,
-                    "fakeid": fakeid,
-                    "account": nickname,
-                    "title": title,
-                    "digest": digest[:500],
-                    "link": norm,
-                    "cover": art.get("cover") or "",
-                    "publish_time": pub_ts,
-                    "publish_date": _ts_to_date(pub_ts),
-                    "fetched_at": _iso_now(),
-                    "content_excerpt": plain[:4000] if plain else digest[:4000],
-                    "content_missing": content_missing,
-                    "projects": [r["repo_id"] for r in repos],
-                    "tags": tags,
-                    "article_type": atype,
-                    "read": False,
-                    "read_at": "",
-                }
+                cache_limit = max_pages * count
+                added_from_cache = 0
+                for art in ordered:
+                    norm = normalize_wechat_url(art.get("link") or "")
+                    if not norm or norm in by_link:
+                        continue
+                    pub_ts = _safe_int(art.get("update_time") or art.get("create_time") or art.get("publish_time"))
+                    if cutoff_ts and pub_ts and pub_ts < cutoff_ts:
+                        break  # 已按时间倒序，后面只会更旧
+                    status = _ingest(art)
+                    if status == "added":
+                        added_from_cache += 1
+                        stats["reused_list"] += 1
+                        _sleep(random.uniform(0.8, 1.8))
+                    if added_from_cache >= cache_limit:
+                        break
+                # 缓存刚在 #articles 刷新过：直接视为最新列表，不再翻上游
+                if snapshot.get("fresh"):
+                    skip_upstream = True
+                    stats["list_from_cache"] = True
 
-                for repo in repos:
-                    rid = repo["repo_id"]
-                    p = projects.get(rid)
-                    if p is None:
-                        p = new_project(repo, pub_iso, nickname, aid)
-                        projects[rid] = p
-                        new_projects += 1
-                    _add_mention(p, article, repo, tags, pub_iso)
-                    recompute_project_score(p, now_dt)
+        # ── 2) 缓存不存在 / 已过期 / 未开启复用时，再走上游翻页 ──
+        if not skip_upstream:
+            begin = 0
+            pages = 0
+            while pages < max_pages:
+                res = _fetch_articles_page(
+                    fakeid, begin=begin, count=count, account_name=nickname,
+                    allow_cover_fallback=False, wait_on_rate_limit=True,
+                )
+                page_articles = list(res[0] or []) if res else []
+                if not page_articles:
+                    break
+                can_continue = bool(res[2]) if len(res) > 2 else False
+                dup_count = 0
+                last_is_dup = False
+                for art in page_articles:
+                    if not isinstance(art, dict):
+                        continue
+                    status = _ingest(art)
+                    if status in ("dup", "old"):
+                        dup_count += 1
+                        last_is_dup = True
+                        continue
+                    if status == "skip":
+                        continue
+                    last_is_dup = False
+                    _sleep(random.uniform(0.8, 1.8))
 
-                articles.append(article)
-                with _STORE_LOCK:
-                    _save_articles(articles)
-                    _save_projects(projects)
-                by_link[norm] = article
-                new_articles += 1
-                latest_publish = max(latest_publish, pub_ts)
-                _sleep(random.uniform(0.8, 1.8))
-
-            pages += 1
-            if dup_count > 0 and (last_is_dup or dup_count >= 2):
-                break
-            if not can_continue:
-                break
-            begin += count
-            _sleep(random.uniform(1.5, 3.0))
+                pages += 1
+                if dup_count > 0 and (last_is_dup or dup_count >= 2):
+                    break
+                if not can_continue:
+                    break
+                begin += count
+                _sleep(random.uniform(1.5, 3.0))
 
         self._touch_source_ok(fakeid, latest_publish or None)
-        return new_articles, new_projects
+        return new_articles, new_projects, stats
 
     def _patch_source(self, fakeid: str, patch: dict) -> None:
         if not fakeid:
@@ -2329,6 +2555,7 @@ def _article_brief(a: dict) -> dict:
         "projects": a.get("projects", []),
         "read": bool(a.get("read")),
         "content_missing": bool(a.get("content_missing")),
+        "content_source": a.get("content_source", ""),
     }
 
 
@@ -2843,11 +3070,45 @@ def push_feishu_briefing(briefing: dict, settings: dict | None = None) -> dict:
 # 筛选 / 导出数据准备
 # ─────────────────────────────────────────────────────────────
 
+def _parse_time_bound(value, *, is_end: bool = False) -> int | None:
+    """解析时间范围边界为 epoch 秒。
+
+    支持：YYYY-MM-DD（按本地日首/日尾）、datetime-local 的 YYYY-MM-DDTHH:MM
+    （结束统一补齐到该分钟最后一秒）、以及完整 ISO 时间。非法返回 None。
+    """
+    s = str(value or "").strip()
+    if not s:
+        return None
+    try:
+        if re.fullmatch(r"\d{4}-\d{2}-\d{2}", s):
+            parsed = dt.datetime.strptime(s, "%Y-%m-%d")
+            if is_end:
+                parsed = parsed.replace(hour=23, minute=59, second=59, microsecond=999999)
+            return int(parsed.timestamp())
+        raw = s.replace("Z", "+00:00").replace("/", "-")
+        if re.fullmatch(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}", raw):
+            parsed = dt.datetime.strptime(raw.replace(" ", "T"), "%Y-%m-%dT%H:%M")
+            if is_end:
+                parsed = parsed.replace(second=59, microsecond=999999)
+            return int(parsed.timestamp())
+        parsed = dt.datetime.fromisoformat(raw)
+        return int(parsed.timestamp())
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def _filter_articles(args) -> list[dict]:
     with _STORE_LOCK:
         articles = _load_articles()
         projects = _load_projects()
     date = (args.get("date") or "").strip()
+    start_raw = (args.get("start") or "").strip()
+    end_raw = (args.get("end") or "").strip()
+    use_range = bool(start_raw or end_raw)
+    start_ts = _parse_time_bound(start_raw, is_end=False) if start_raw else None
+    end_ts = _parse_time_bound(end_raw, is_end=True) if end_raw else None
+    if use_range and ((start_raw and start_ts is None) or (end_raw and end_ts is None)):
+        return []
     source = (args.get("source") or "").strip()
     q = (args.get("q") or "").strip().lower()
     tag = (args.get("tag") or "").strip()
@@ -2855,7 +3116,13 @@ def _filter_articles(args) -> list[dict]:
     unread = str(args.get("unread") or "").lower() in ("1", "true", "yes")
     items = []
     for a in articles:
-        if date and (a.get("publish_date") or "") != date:
+        if use_range:
+            ts = _safe_int(a.get("publish_time"))
+            if start_ts is not None and ts < start_ts:
+                continue
+            if end_ts is not None and ts > end_ts:
+                continue
+        elif date and (a.get("publish_date") or "") != date:
             continue
         if source and source not in (a.get("account") or "") and source != (a.get("fakeid") or ""):
             continue
@@ -3034,7 +3301,21 @@ def api_overview():
 @open_source_bp.route("/feed", methods=["GET"])
 def api_feed():
     today = _now_dt().strftime("%Y-%m-%d")
-    date = (request.args.get("date") or today).strip()
+    start_raw = (request.args.get("start") or "").strip()
+    end_raw = (request.args.get("end") or "").strip()
+    use_range = bool(start_raw or end_raw)
+    date = ""
+    if use_range:
+        start_ts = _parse_time_bound(start_raw, is_end=False) if start_raw else None
+        end_ts = _parse_time_bound(end_raw, is_end=True) if end_raw else None
+        if start_raw and start_ts is None:
+            return _err("开始时间格式无效，请使用 2026-12-25 或 2026-12-25T09:30")
+        if end_raw and end_ts is None:
+            return _err("结束时间格式无效，请使用 2026-12-25 或 2026-12-25T09:30")
+        if start_ts is not None and end_ts is not None and start_ts > end_ts:
+            return _err("开始时间不能晚于结束时间")
+    else:
+        date = (request.args.get("date") or today).strip()
     page = max(1, _safe_int(request.args.get("page"), 1))
     page_size = max(1, min(100, _safe_int(request.args.get("page_size"), 20)))
     with _STORE_LOCK:
@@ -3045,6 +3326,8 @@ def api_feed():
     items = [_article_payload(a, projects) for a in filtered[start:start + page_size]]
     return jsonify({
         "date": date,
+        "start": start_raw if use_range else "",
+        "end": end_raw if use_range else "",
         "items": items,
         "total": total,
         "page": page,
@@ -3733,10 +4016,11 @@ def api_settings_save():
         ("retention_days", 1, 3650),
         ("max_articles", 100, 20000),
         ("star_history_pages", 1, 10),
+        ("cache_fresh_minutes", 0, 1440),
     ):
         if key in data:
             settings[key] = max(lo, min(hi, _safe_int(data.get(key), settings.get(key, lo))))
-    for key in ("github_enrich_enabled", "obsidian_auto_export", "auto_briefing"):
+    for key in ("github_enrich_enabled", "obsidian_auto_export", "auto_briefing", "reuse_article_cache"):
         if key in data:
             settings[key] = bool(data.get(key))
     if "obsidian_export_dir" in data:

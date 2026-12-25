@@ -375,16 +375,68 @@ body:not(.wechat-theme) .os-badge-muted { background: rgba(255, 255, 255, 0.06);
     gap: 8px;
 }
 
-.os-date-nav {
+.os-range-bar {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
-    gap: 6px;
+    gap: 8px 12px;
+    width: 100%;
 }
 
-.os-date-input {
-    width: 148px;
-    padding: 6px 10px;
-    font-size: 0.84rem;
+.os-range-presets {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    padding: 3px;
+    border-radius: 10px;
+    background: var(--bg-secondary, #f5f6f8);
+    border: 1px solid var(--border-color, #e5e7eb);
+}
+
+.os-range-btn {
+    border: none;
+    background: transparent;
+    color: var(--text-secondary, #555);
+    font-size: 0.8rem;
+    padding: 5px 10px;
+    border-radius: 8px;
+    cursor: pointer;
+    line-height: 1.2;
+    white-space: nowrap;
+    transition: background 0.15s, color 0.15s;
+}
+
+.os-range-btn:hover {
+    color: var(--primary, #07c160);
+    background: var(--bg-card, #fff);
+}
+
+.os-range-btn.is-active {
+    background: var(--primary, #07c160);
+    color: #fff;
+    font-weight: 600;
+}
+
+.os-range-inputs {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+    flex: 1 1 auto;
+    min-width: 0;
+}
+
+.os-range-input {
+    width: auto;
+    min-width: 178px;
+    padding: 6px 8px;
+    font-size: 0.82rem;
+    border-radius: 8px;
+}
+
+.os-range-sep {
+    color: var(--text-muted);
+    font-size: 0.8rem;
 }
 
 .os-filter,
@@ -2053,6 +2105,21 @@ body:not(.wechat-theme) .os-prio-p2 { background: rgba(255, 255, 255, 0.08); }
     .os-toolbar-extra {
         flex: 1 1 100%;
         width: 100%;
+    }
+    .os-range-bar {
+        align-items: stretch;
+    }
+    .os-range-presets {
+        width: 100%;
+        overflow-x: auto;
+        justify-content: flex-start;
+    }
+    .os-range-inputs {
+        width: 100%;
+    }
+    .os-range-input {
+        flex: 1 1 150px;
+        min-width: 0;
     }
     .os-filter,
     .os-search {
